@@ -13,7 +13,7 @@ from .discovery import (
     DimontDiscoveryTool,
     MemeDiscoveryTool,
     MotifDiscoveryTool,
-    SitegaDiscoveryTool,
+    # SITEGA-DISABLED: SitegaDiscoveryTool,
     SlimDiscoveryTool,
     StremeDiscoveryTool,
 )
@@ -21,11 +21,12 @@ from .evaluation import PerformanceEvaluator
 from .external import (
     DEFAULT_BAMM_COMMAND,
     DEFAULT_MEME_COMMAND,
-    DEFAULT_SITEGA_COMMAND,
+    # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
     DEFAULT_STREME_COMMAND,
     resolve_command,
     resolve_existing_path,
 )
+from .io import read_peak_signals
 from .pipeline import DeNovoPipeline
 
 
@@ -57,27 +58,29 @@ def create_arg_parser() -> argparse.ArgumentParser:
     discovery.add_argument(
         "-t",
         "--tool",
-        choices=["streme", "meme", "bamm", "dimont", "slim", "sitega"],
+        choices=["streme", "meme", "bamm", "dimont", "slim"],
         default="streme",
     )
     discovery.add_argument("-n", "--nmotifs", type=int, default=5)
     discovery.add_argument("-l", "--length", default="8-20-4")
     discovery.add_argument("-o", "--order", default="1-4-1")
-    discovery.add_argument(
-        "--lpd",
-        type=int,
-        default=6,
-        help="SiteGA maximum LPD distance (1..6)",
-    )
-    discovery.add_argument(
-        "--features",
-        default="10-40-10",
-        help="SiteGA feature-count grid",
-    )
+    # SITEGA-DISABLED: SiteGA --lpd and --features options
+    # discovery.add_argument(
+    #     "--lpd",
+    #     type=int,
+    #     default=6,
+    #     help="SiteGA maximum LPD distance (1..6)",
+    # )
+    # discovery.add_argument(
+    #     "--features",
+    #     default="10-40-10",
+    #     help="SiteGA feature-count grid",
+    # )
+    # SITEGA-DISABLED-END
     discovery.add_argument("--meme-command")
     discovery.add_argument("--streme-command")
     discovery.add_argument("--bamm-command")
-    discovery.add_argument("--sitega-command")
+    # SITEGA-DISABLED: discovery.add_argument("--sitega-command")
     discovery.add_argument("--dimont-jar")
     discovery.add_argument("--slim-jar")
     discovery.add_argument("--java-command", default="java")
@@ -97,6 +100,20 @@ def create_arg_parser() -> argparse.ArgumentParser:
     discovery.add_argument("--slim-starts", type=int, default=20)
     discovery.add_argument(
         "--slim-modify", action=argparse.BooleanOptionalAction, default=True
+    )
+    discovery.add_argument(
+        "--signal-bed",
+        help="BED/narrowPeak table with the peak signal for dimont and slim; "
+        "its name column (4) must match the foreground FASTA names or their "
+        "part before '::'. Without it the signal decreases along the "
+        "foreground FASTA, which must then be sorted from the strongest peak "
+        "to the weakest",
+    )
+    discovery.add_argument(
+        "--signal-column",
+        type=int,
+        help="1-based signal column of --signal-bed (default: 7, signalValue, "
+        "for .narrowPeak/.broadPeak files; 5, the score, for other BED files)",
     )
 
     evaluation = parser.add_argument_group("evaluation")
@@ -121,7 +138,12 @@ def create_arg_parser() -> argparse.ArgumentParser:
 
     other = parser.add_argument_group("other")
     other.add_argument("--jobs", type=int, default=1)
-    other.add_argument("--seed", type=int)
+    other.add_argument(
+        "--seed",
+        type=int,
+        help="base seed for bootstrap tasks; currently has no effect for any "
+        "enabled discovery tool",
+    )
     other.add_argument("-v", "--verbose", action="store_true")
     return parser
 
@@ -141,8 +163,16 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error(
             "--comparison-criterion p-value requires --mimosa-null-distribution"
         )
-    if args.tool == "sitega" and not 1 <= args.lpd <= 6:
-        parser.error("--lpd must be between 1 and 6")
+    # SITEGA-DISABLED: SiteGA --lpd validation
+    # if args.tool == "sitega" and not 1 <= args.lpd <= 6:
+    #     parser.error("--lpd must be between 1 and 6")
+    # SITEGA-DISABLED-END
+    if args.signal_bed is None and args.signal_column is not None:
+        parser.error("--signal-column requires --signal-bed")
+    if args.signal_bed is not None and args.tool not in ("dimont", "slim"):
+        parser.error("--signal-bed is only used by the dimont and slim tools")
+    if args.signal_column is not None and args.signal_column < 5:
+        parser.error("--signal-column must be 5 or greater")
 
 
 def _command_exists(command: str) -> bool:
@@ -196,14 +226,16 @@ TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
             "HORDEMOTIFS_BAMM_COMMAND",
         ),
     ),
-    "sitega": (
-        CommandRequirement(
-            "SiteGA",
-            DEFAULT_SITEGA_COMMAND,
-            "sitega_command",
-            "HORDEMOTIFS_SITEGA_COMMAND",
-        ),
-    ),
+    # SITEGA-DISABLED: SiteGA command requirement
+    # "sitega": (
+    #     CommandRequirement(
+    #         "SiteGA",
+    #         DEFAULT_SITEGA_COMMAND,
+    #         "sitega_command",
+    #         "HORDEMOTIFS_SITEGA_COMMAND",
+    #     ),
+    # ),
+    # SITEGA-DISABLED-END
     "dimont": (CommandRequirement("Java", "java", "java_command", None),),
     "slim": (CommandRequirement("Java", "java", "java_command", None),),
 }
@@ -254,6 +286,12 @@ def _build_bamm(args: argparse.Namespace) -> MotifDiscoveryTool:
     return BammDiscoveryTool(args.bamm_command, args.streme_command)
 
 
+def _read_signals(args: argparse.Namespace) -> dict[str, float] | None:
+    if args.signal_bed is None:
+        return None
+    return read_peak_signals(args.signal_bed, args.signal_column)
+
+
 def _build_dimont(args: argparse.Namespace) -> MotifDiscoveryTool:
     return DimontDiscoveryTool(
         jar_path=args.dimont_jar,
@@ -266,6 +304,7 @@ def _build_dimont(args: argparse.Namespace) -> MotifDiscoveryTool:
         motif_order=args.dimont_motif_order,
         ess=args.dimont_ess,
         starts=args.dimont_starts,
+        signals=_read_signals(args),
     )
 
 
@@ -281,11 +320,14 @@ def _build_slim(args: argparse.Namespace) -> MotifDiscoveryTool:
         motif_order=args.slim_motif_order,
         modify=args.slim_modify,
         starts=args.slim_starts,
+        signals=_read_signals(args),
     )
 
 
-def _build_sitega(args: argparse.Namespace) -> MotifDiscoveryTool:
-    return SitegaDiscoveryTool(args.sitega_command, 1, args.seed)
+# SITEGA-DISABLED: SiteGA tool builder
+# def _build_sitega(args: argparse.Namespace) -> MotifDiscoveryTool:
+#     return SitegaDiscoveryTool(args.sitega_command, 1, args.seed)
+# SITEGA-DISABLED-END
 
 
 TOOL_BUILDERS: dict[str, Callable[[argparse.Namespace], MotifDiscoveryTool]] = {
@@ -294,7 +336,7 @@ TOOL_BUILDERS: dict[str, Callable[[argparse.Namespace], MotifDiscoveryTool]] = {
     "bamm": _build_bamm,
     "dimont": _build_dimont,
     "slim": _build_slim,
-    "sitega": _build_sitega,
+    # SITEGA-DISABLED: "sitega": _build_sitega,
 }
 
 
@@ -310,9 +352,11 @@ def setup_discovery_params(args: argparse.Namespace) -> dict[str, list[int]]:
     params = {"length": parse_range(args.length)}
     if args.tool == "bamm":
         params["order"] = parse_range(args.order)
-    if args.tool == "sitega":
-        params["lpd"] = [args.lpd]
-        params["features"] = parse_range(args.features)
+    # SITEGA-DISABLED: SiteGA discovery grid (--lpd, --features)
+    # if args.tool == "sitega":
+    #     params["lpd"] = [args.lpd]
+    #     params["features"] = parse_range(args.features)
+    # SITEGA-DISABLED-END
     return params
 
 

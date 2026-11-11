@@ -10,7 +10,7 @@ import subprocess
 DEFAULT_MEME_COMMAND = "meme"
 DEFAULT_STREME_COMMAND = "streme"
 DEFAULT_BAMM_COMMAND = "BaMMmotif"
-DEFAULT_SITEGA_COMMAND = "sitega"
+# SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND = "sitega"
 
 
 def resolve_command(

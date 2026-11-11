@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+# SITEGA-DISABLED: import json
 import glob
-import json
 import logging
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from mimosa.errors import ModelFormatError
 from .external import (
     DEFAULT_BAMM_COMMAND,
     DEFAULT_MEME_COMMAND,
-    DEFAULT_SITEGA_COMMAND,
+    # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
     DEFAULT_STREME_COMMAND,
     resolve_command,
     resolve_existing_path,
@@ -31,8 +32,7 @@ class MotifDiscoveryTool(ABC):
     """Common interface for external discovery adapters.
 
     discover() consumes these keyword arguments on top of the positional
-    ones: ``length`` for every tool, ``order`` for bamm, and ``lpd``,
-    ``features``, and ``seed`` for sitega.
+    ones: ``length`` for every tool and ``order`` for bamm.
     """
 
     def __init__(self, name: str) -> None:
@@ -449,6 +449,7 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
         motif_order: int = 0,
         ess: float = 4.0,
         starts: int = 20,
+        signals: Mapping[str, float] | None = None,
     ) -> None:
         super().__init__("dimont")
         self.jar_path = jar_path
@@ -461,6 +462,7 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
         self.motif_order = motif_order
         self.ess = ess
         self.starts = starts
+        self.signals = signals
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
@@ -478,6 +480,7 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
             os.path.join(output_dir, data_name),
             self.position_tag,
             self.value_tag,
+            self.signals,
         )
         run_checked(
             _build_dimont_args(
@@ -518,6 +521,7 @@ class SlimDiscoveryTool(MotifDiscoveryTool):
         motif_order: int = -5,
         modify: bool = True,
         starts: int = 20,
+        signals: Mapping[str, float] | None = None,
     ) -> None:
         super().__init__("slim")
         self.jar_path = jar_path
@@ -530,6 +534,7 @@ class SlimDiscoveryTool(MotifDiscoveryTool):
         self.motif_order = motif_order
         self.modify = modify
         self.starts = starts
+        self.signals = signals
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
@@ -547,6 +552,7 @@ class SlimDiscoveryTool(MotifDiscoveryTool):
             os.path.join(output_dir, data_name),
             self.position_tag,
             self.value_tag,
+            self.signals,
         )
         run_checked(
             _build_slim_args(
@@ -574,159 +580,161 @@ class SlimDiscoveryTool(MotifDiscoveryTool):
         )
 
 
-def _manifest_model_path(root: Path, value: object) -> Path:
-    if not isinstance(value, str) or not value:
-        raise ValueError("SiteGA manifest model_file must be a non-empty string")
-    if os.path.isabs(value) or "\\" in value or "\x00" in value:
-        raise ValueError("SiteGA manifest model_file must be a relative POSIX path")
-    parts = value.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        raise ValueError("SiteGA manifest model_file contains path traversal")
-    for index, _ in enumerate(parts):
-        component = root.joinpath(*parts[: index + 1])
-        if component.is_symlink():
-            raise ValueError("SiteGA manifest model_file contains a symlink")
-    candidate = (root / Path(*parts)).resolve()
-    try:
-        common = os.path.commonpath((str(root), str(candidate)))
-    except ValueError as exc:
-        # commonpath raises on mixed absolute/relative or different drives.
-        raise ValueError("SiteGA manifest model_file escapes output directory") from exc
-    if common != str(root):
-        raise ValueError("SiteGA manifest model_file escapes output directory")
-    return candidate
-
-
-def _read_sitega_manifest(
-    manifest_path: Path, output_dir: str, expected_length: int, number_of_motifs: int
-) -> list[MotifModel]:
-    _require_number_of_motifs(number_of_motifs)
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"SiteGA manifest is missing: {manifest_path}")
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"Invalid SiteGA manifest: {manifest_path}") from exc
-    if not isinstance(manifest, dict):
-        raise ValueError("SiteGA manifest must be an object")
-    required = ("schema_version", "status", "message", "models")
-    missing = [key for key in required if key not in manifest]
-    if missing:
-        raise ValueError(
-            "SiteGA manifest is missing required fields: " + ", ".join(missing)
-        )
-    version = manifest["schema_version"]
-    if isinstance(version, bool) or not isinstance(version, int) or version != 1:
-        raise ValueError("SiteGA manifest schema_version must be 1")
-    status = manifest["status"]
-    message = manifest["message"]
-    if not isinstance(status, str) or not status:
-        raise ValueError("SiteGA manifest status must be a non-empty string")
-    if not isinstance(message, str):
-        raise ValueError("SiteGA manifest message must be a string")
-    entries = manifest["models"]
-    if not isinstance(entries, list):
-        raise ValueError("SiteGA manifest models must be a list")
-    if status == "failure":
-        raise RuntimeError(f"SiteGA failed: {message}")
-    if status != "success":
-        raise ValueError(f"unsupported SiteGA manifest status: {status!r}")
-    if not entries:
-        raise ValueError("SiteGA manifest models must be a non-empty list")
-
-    root = Path(output_dir).resolve()
-    models: list[MotifModel] = []
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise ValueError("SiteGA manifest model entry must be an object")
-        required = ("model_file", "model_type", "length", "name")
-        missing = [key for key in required if key not in entry]
-        if missing:
-            raise ValueError(
-                "SiteGA manifest model is missing required fields: "
-                + ", ".join(missing)
-            )
-        if not isinstance(entry["model_type"], str):
-            raise ValueError("SiteGA manifest model_type must be a string")
-        if entry["model_type"] != "sitega":
-            raise ValueError("SiteGA manifest model_type must be 'sitega'")
-        length = entry["length"]
-        if (
-            isinstance(length, bool)
-            or not isinstance(length, int)
-            or length != expected_length
-        ):
-            raise ValueError("SiteGA manifest model length is incompatible")
-        name = entry["name"]
-        if not isinstance(name, str) or not name:
-            raise ValueError("SiteGA manifest model name must be non-empty")
-        path = _manifest_model_path(root, entry["model_file"])
-        if not path.is_file():
-            raise FileNotFoundError(f"SiteGA model is missing: {path}")
-        model = read_model(path, format="sitega")
-        if model.motif_length != expected_length:
-            raise ValueError(
-                f"SiteGA model {path} has length {model.motif_length}, expected {expected_length}"
-            )
-        models.append(replace(model, name=name))
-    selected = models[:number_of_motifs]
-    if not selected:
-        raise RuntimeError("SiteGA manifest contains no requested models")
-    return selected
-
-
-class SitegaDiscoveryTool(MotifDiscoveryTool):
-    def __init__(
-        self,
-        command: str | None = None,
-        threads: int | None = 1,
-        seed: int | None = None,
-    ) -> None:
-        super().__init__("sitega")
-        self.command = command
-        self.threads = threads
-        self.seed = seed
-
-    def discover(
-        self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
-    ) -> list[MotifModel]:
-        _require_number_of_motifs(number_of_motifs)
-        length = _require_length(kwargs)
-        lpd = int(kwargs.get("lpd", 6))
-        features = int(kwargs.get("features", 20))
-        if not 1 <= lpd <= 6:
-            raise ValueError("SiteGA lpd must be between 1 and 6")
-        if features < 1:
-            raise ValueError("SiteGA features must be positive")
-        os.makedirs(output_dir, exist_ok=True)
-        manifest = Path(output_dir) / "manifest.json"
-        executable = resolve_command(
-            DEFAULT_SITEGA_COMMAND,
-            explicit=self.command,
-            env_var="HORDEMOTIFS_SITEGA_COMMAND",
-        )
-        command = [
-            executable,
-            "--foreground",
-            foreground,
-            "--background",
-            background,
-            "--output-dir",
-            output_dir,
-            "--length",
-            str(length),
-            "--lpd",
-            str(lpd),
-            "--features",
-            str(features),
-            "--number-of-motifs",
-            str(number_of_motifs),
-            "--manifest",
-            os.fspath(manifest),
-        ]
-        if self.threads is not None:
-            command.extend(["--threads", str(self.threads)])
-        if kwargs.get("seed", self.seed) is not None:
-            command.extend(["--seed", str(kwargs.get("seed", self.seed))])
-        run_checked(command)
-        return _read_sitega_manifest(manifest, output_dir, length, number_of_motifs)
+# SITEGA-DISABLED: SiteGA manifest reader and SitegaDiscoveryTool (temporarily disabled; see PLAN.md)
+# def _manifest_model_path(root: Path, value: object) -> Path:
+#     if not isinstance(value, str) or not value:
+#         raise ValueError("SiteGA manifest model_file must be a non-empty string")
+#     if os.path.isabs(value) or "\\" in value or "\x00" in value:
+#         raise ValueError("SiteGA manifest model_file must be a relative POSIX path")
+#     parts = value.split("/")
+#     if any(part in ("", ".", "..") for part in parts):
+#         raise ValueError("SiteGA manifest model_file contains path traversal")
+#     for index, _ in enumerate(parts):
+#         component = root.joinpath(*parts[: index + 1])
+#         if component.is_symlink():
+#             raise ValueError("SiteGA manifest model_file contains a symlink")
+#     candidate = (root / Path(*parts)).resolve()
+#     try:
+#         common = os.path.commonpath((str(root), str(candidate)))
+#     except ValueError as exc:
+#         # commonpath raises on mixed absolute/relative or different drives.
+#         raise ValueError("SiteGA manifest model_file escapes output directory") from exc
+#     if common != str(root):
+#         raise ValueError("SiteGA manifest model_file escapes output directory")
+#     return candidate
+#
+#
+# def _read_sitega_manifest(
+#     manifest_path: Path, output_dir: str, expected_length: int, number_of_motifs: int
+# ) -> list[MotifModel]:
+#     _require_number_of_motifs(number_of_motifs)
+#     if not manifest_path.is_file():
+#         raise FileNotFoundError(f"SiteGA manifest is missing: {manifest_path}")
+#     try:
+#         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+#     except (OSError, json.JSONDecodeError) as exc:
+#         raise ValueError(f"Invalid SiteGA manifest: {manifest_path}") from exc
+#     if not isinstance(manifest, dict):
+#         raise ValueError("SiteGA manifest must be an object")
+#     required = ("schema_version", "status", "message", "models")
+#     missing = [key for key in required if key not in manifest]
+#     if missing:
+#         raise ValueError(
+#             "SiteGA manifest is missing required fields: " + ", ".join(missing)
+#         )
+#     version = manifest["schema_version"]
+#     if isinstance(version, bool) or not isinstance(version, int) or version != 1:
+#         raise ValueError("SiteGA manifest schema_version must be 1")
+#     status = manifest["status"]
+#     message = manifest["message"]
+#     if not isinstance(status, str) or not status:
+#         raise ValueError("SiteGA manifest status must be a non-empty string")
+#     if not isinstance(message, str):
+#         raise ValueError("SiteGA manifest message must be a string")
+#     entries = manifest["models"]
+#     if not isinstance(entries, list):
+#         raise ValueError("SiteGA manifest models must be a list")
+#     if status == "failure":
+#         raise RuntimeError(f"SiteGA failed: {message}")
+#     if status != "success":
+#         raise ValueError(f"unsupported SiteGA manifest status: {status!r}")
+#     if not entries:
+#         raise ValueError("SiteGA manifest models must be a non-empty list")
+#
+#     root = Path(output_dir).resolve()
+#     models: list[MotifModel] = []
+#     for entry in entries:
+#         if not isinstance(entry, dict):
+#             raise ValueError("SiteGA manifest model entry must be an object")
+#         required = ("model_file", "model_type", "length", "name")
+#         missing = [key for key in required if key not in entry]
+#         if missing:
+#             raise ValueError(
+#                 "SiteGA manifest model is missing required fields: "
+#                 + ", ".join(missing)
+#             )
+#         if not isinstance(entry["model_type"], str):
+#             raise ValueError("SiteGA manifest model_type must be a string")
+#         if entry["model_type"] != "sitega":
+#             raise ValueError("SiteGA manifest model_type must be 'sitega'")
+#         length = entry["length"]
+#         if (
+#             isinstance(length, bool)
+#             or not isinstance(length, int)
+#             or length != expected_length
+#         ):
+#             raise ValueError("SiteGA manifest model length is incompatible")
+#         name = entry["name"]
+#         if not isinstance(name, str) or not name:
+#             raise ValueError("SiteGA manifest model name must be non-empty")
+#         path = _manifest_model_path(root, entry["model_file"])
+#         if not path.is_file():
+#             raise FileNotFoundError(f"SiteGA model is missing: {path}")
+#         model = read_model(path, format="sitega")
+#         if model.motif_length != expected_length:
+#             raise ValueError(
+#                 f"SiteGA model {path} has length {model.motif_length}, expected {expected_length}"
+#             )
+#         models.append(replace(model, name=name))
+#     selected = models[:number_of_motifs]
+#     if not selected:
+#         raise RuntimeError("SiteGA manifest contains no requested models")
+#     return selected
+#
+#
+# class SitegaDiscoveryTool(MotifDiscoveryTool):
+#     def __init__(
+#         self,
+#         command: str | None = None,
+#         threads: int | None = 1,
+#         seed: int | None = None,
+#     ) -> None:
+#         super().__init__("sitega")
+#         self.command = command
+#         self.threads = threads
+#         self.seed = seed
+#
+#     def discover(
+#         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
+#     ) -> list[MotifModel]:
+#         _require_number_of_motifs(number_of_motifs)
+#         length = _require_length(kwargs)
+#         lpd = int(kwargs.get("lpd", 6))
+#         features = int(kwargs.get("features", 20))
+#         if not 1 <= lpd <= 6:
+#             raise ValueError("SiteGA lpd must be between 1 and 6")
+#         if features < 1:
+#             raise ValueError("SiteGA features must be positive")
+#         os.makedirs(output_dir, exist_ok=True)
+#         manifest = Path(output_dir) / "manifest.json"
+#         executable = resolve_command(
+#             DEFAULT_SITEGA_COMMAND,
+#             explicit=self.command,
+#             env_var="HORDEMOTIFS_SITEGA_COMMAND",
+#         )
+#         command = [
+#             executable,
+#             "--foreground",
+#             foreground,
+#             "--background",
+#             background,
+#             "--output-dir",
+#             output_dir,
+#             "--length",
+#             str(length),
+#             "--lpd",
+#             str(lpd),
+#             "--features",
+#             str(features),
+#             "--number-of-motifs",
+#             str(number_of_motifs),
+#             "--manifest",
+#             os.fspath(manifest),
+#         ]
+#         if self.threads is not None:
+#             command.extend(["--threads", str(self.threads)])
+#         if kwargs.get("seed", self.seed) is not None:
+#             command.extend(["--seed", str(kwargs.get("seed", self.seed))])
+#         run_checked(command)
+#         return _read_sitega_manifest(manifest, output_dir, length, number_of_motifs)
+# SITEGA-DISABLED-END

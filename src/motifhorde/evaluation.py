@@ -424,8 +424,10 @@ def _run_discovery_task(
     discovery_tool: MotifDiscoveryTool, task: BootstrapTask
 ) -> dict[str, Any]:
     kwargs = dict(task["params"])
-    if task["seed"] is not None and discovery_tool.name == "sitega":
-        kwargs["seed"] = task["seed"]
+    # SITEGA-DISABLED: SiteGA-only per-task seed (the generic seed mechanism arrives in stage 5)
+    # if task["seed"] is not None and discovery_tool.name == "sitega":
+    #     kwargs["seed"] = task["seed"]
+    # SITEGA-DISABLED-END
     try:
         motifs = discovery_tool.discover(
             task["fg_path"],

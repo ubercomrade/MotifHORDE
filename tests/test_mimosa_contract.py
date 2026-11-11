@@ -71,11 +71,13 @@ def test_all_discovery_readers_return_mimosa_models(tmp_path):
             "motif.ihbcp",
             "\n\n".join(["0.25 0.25 0.25 0.25"] * 4),
         ),
-        "sitega": (
-            "motif.mat",
-            "SiteGATest\n1\tLPD count\n4\tModel length\n"
-            "0.0\tMinimum\n1.0\tRazmah\n0\t2\t1.5\t0\tac\n",
-        ),
+        # SITEGA-DISABLED: SiteGA model reader fixture
+        # "sitega": (
+        #     "motif.mat",
+        #     "SiteGATest\n1\tLPD count\n4\tModel length\n"
+        #     "0.0\tMinimum\n1.0\tRazmah\n0\t2\t1.5\t0\tac\n",
+        # ),
+        # SITEGA-DISABLED-END
         "dimont": (
             "motif.xml",
             "<root><MarkovModelDiffSM><bayesianNetworkSF><trees>"
@@ -104,7 +106,7 @@ def test_all_discovery_readers_return_mimosa_models(tmp_path):
         "meme": 4,
         "pfm": 4,
         "bamm": 4,
-        "sitega": 4,
+        # SITEGA-DISABLED: "sitega": 4,
         "dimont": 1,
         "slim": 1,
     }
@@ -115,5 +117,6 @@ def test_all_discovery_readers_return_mimosa_models(tmp_path):
         if model_format == "bamm":
             kwargs["order"] = 0
         model = read_model(path, **kwargs)
-        assert type(model).__name__ in {"PWM", "BaMM", "SiteGA", "Dimont", "Slim"}
+        # SITEGA-DISABLED: add "SiteGA" back to this set when SiteGA is restored
+        assert type(model).__name__ in {"PWM", "BaMM", "Dimont", "Slim"}
         assert model.motif_length == expected_lengths[model_format]

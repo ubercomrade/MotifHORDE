@@ -248,8 +248,10 @@ def test_jstacs_fasta_and_single_internal_thread(tmp_path):
     source.write_text(">first description\nACGT\n>second\nTGCA\n")
     write_jstacs_fasta(os.fspath(source), os.fspath(output))
     lines = output.read_text().splitlines()
-    assert lines[0] == "> position: 2; value: 1.0"
-    assert lines[2] == "> position: 2; value: 2.0"
+    # Jstacs ranks sequences by a signal where larger means more confident, so
+    # without a signal table the first sequence of the file gets the largest one.
+    assert lines[0] == "> position: 2; value: 2"
+    assert lines[2] == "> position: 2; value: 1"
 
     args = _build_jstacs_args(
         "java",
