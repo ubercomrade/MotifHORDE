@@ -5,7 +5,9 @@ channels:
 dependencies:
   - python>=3.12,<3.14
   - meme
-  - bammmotif2
+  # BaMMmotif (bammmotif2) and slimdimont (dimont), which trains the dimont and slim models.
+  - bioconda::bammmotif2>=2.0.0
+  - bioconda::dimont>=2.4.1
   - conda-forge::openmp
   - pip
   - pip:

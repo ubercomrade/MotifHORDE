@@ -143,6 +143,85 @@ def test_validate_args_rejects_misplaced_signal_options(argv):
 
 
 @pytest.mark.parametrize("tool", ["dimont", "slim"])
+@pytest.mark.parametrize("length", ["5", "4-12-4", "8,5", "x"])
+def test_validate_args_rejects_jstacs_lengths_below_six(tool, length):
+    # SlimDimont 2.4.1 crashes below motif width 6 (see
+    # SLIMDIMONT_MIN_MOTIF_LENGTH); it trains both the dimont and slim models.
+    _expect_system_exit(["-t", tool, "--length", length])
+
+
+@pytest.mark.parametrize(("tool", "length"), [("slim", "6-18-4"), ("dimont", "6")])
+def test_validate_args_accepts_supported_jstacs_lengths(tool, length):
+    validate_args(create_arg_parser(), _parse(["-t", tool, "--length", length]))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-t", "dimont", "--dimont-order", "-1"],
+        ["-t", "dimont", "--dimont-order", "4"],
+        ["-t", "slim", "--slim-distance", "0"],
+        ["-t", "slim", "--slim-distance", "-5"],
+        ["-t", "dimont", "--jstacs-starts", "0"],
+        ["-t", "slim", "--jstacs-starts", "101"],
+    ],
+)
+def test_validate_args_rejects_out_of_range_jstacs_options(argv):
+    _expect_system_exit(argv)
+
+
+@pytest.mark.parametrize(
+    ("argv", "kind", "motif_order"),
+    [
+        (["-t", "dimont"], "dimont", 0),
+        (["-t", "dimont", "--dimont-order", "3"], "dimont", 3),
+        (["-t", "slim"], "slim", -5),
+        (["-t", "slim", "--slim-distance", "2"], "slim", -2),
+        # The option of the other model has no effect.
+        (["-t", "dimont", "--slim-distance", "2"], "dimont", 0),
+        (["-t", "slim", "--dimont-order", "3"], "slim", -5),
+    ],
+)
+def test_cli_signs_the_motif_order_from_the_selected_model(argv, kind, motif_order):
+    args = _parse(argv)
+
+    validate_args(create_arg_parser(), args)
+    tool = setup_discovery_tool(args)
+
+    assert tool.name == kind
+    assert tool.motif_order == motif_order
+
+
+def test_cli_passes_the_shared_jstacs_options_to_both_models():
+    for tool in ("dimont", "slim"):
+        args = _parse(
+            [
+                "-t",
+                tool,
+                "--slimdimont-command",
+                "sd",
+                "--jstacs-ess",
+                "2.5",
+                "--jstacs-starts",
+                "7",
+                "--no-jstacs-modify",
+                "--jstacs-bg-order",
+                "1",
+            ]
+        )
+
+        built = setup_discovery_tool(args)
+
+        assert (built.command, built.ess, built.starts, built.modify) == (
+            "sd",
+            2.5,
+            7,
+            False,
+        )
+        assert built.bg_order == 1
+
+
+@pytest.mark.parametrize("tool", ["dimont", "slim"])
 def test_cli_passes_the_signal_table_to_jstacs_tools(tmp_path, tool):
     table = tmp_path / "peaks.narrowPeak"
     table.write_text(
@@ -172,14 +251,11 @@ def test_check_dependencies_accepts_explicit_commands(tmp_path, monkeypatch):
         "HORDEMOTIFS_MEME_COMMAND",
         "HORDEMOTIFS_BAMM_COMMAND",
         # SITEGA-DISABLED: "HORDEMOTIFS_SITEGA_COMMAND",
-        "HORDEMOTIFS_DIMONT_JAR",
-        "HORDEMOTIFS_SLIM_JAR",
+        "HORDEMOTIFS_SLIMDIMONT_COMMAND",
     ):
         monkeypatch.delenv(env, raising=False)
     executable = tmp_path / "fake-tool"
     executable.touch()
-    jar = tmp_path / "tool.jar"
-    jar.touch()
     cases = {
         "streme": ["--streme-command", str(executable)],
         "meme": ["--meme-command", str(executable)],
@@ -190,8 +266,8 @@ def test_check_dependencies_accepts_explicit_commands(tmp_path, monkeypatch):
             str(executable),
         ],
         # SITEGA-DISABLED: "sitega": ["--sitega-command", str(executable)],
-        "dimont": ["--java-command", str(executable), "--dimont-jar", str(jar)],
-        "slim": ["--java-command", str(executable), "--slim-jar", str(jar)],
+        "dimont": ["--slimdimont-command", str(executable)],
+        "slim": ["--slimdimont-command", str(executable)],
     }
     for tool, extra in cases.items():
         check_dependencies(_parse(["-t", tool, *extra]))
@@ -204,14 +280,12 @@ def test_check_dependencies_reports_missing_command():
         check_dependencies(args)
 
 
-def test_check_dependencies_reports_missing_dimont_jar(tmp_path, monkeypatch):
-    monkeypatch.delenv("HORDEMOTIFS_DIMONT_JAR", raising=False)
-    executable = tmp_path / "java"
-    executable.touch()
-    args = _parse(["-t", "dimont", "--java-command", str(executable)])
+@pytest.mark.parametrize("tool", ["dimont", "slim"])
+def test_check_dependencies_reports_missing_slimdimont(monkeypatch, tool):
+    monkeypatch.setenv("HORDEMOTIFS_SLIMDIMONT_COMMAND", "/nonexistent/slimdimont")
 
-    with pytest.raises(RuntimeError, match="HORDEMOTIFS_DIMONT_JAR"):
-        check_dependencies(args)
+    with pytest.raises(RuntimeError, match="SlimDimont dependency missing"):
+        check_dependencies(_parse(["-t", tool]))
 
 
 def test_main_cli_help_exits_zero(capsys):

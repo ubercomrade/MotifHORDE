@@ -9,6 +9,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .discovery import (
+    DIMONT_MAX_ORDER,
+    MAX_JSTACS_STARTS,
+    SLIMDIMONT_MIN_MOTIF_LENGTH,
     BammDiscoveryTool,
     DimontDiscoveryTool,
     MemeDiscoveryTool,
@@ -22,9 +25,9 @@ from .external import (
     DEFAULT_BAMM_COMMAND,
     DEFAULT_MEME_COMMAND,
     # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
+    DEFAULT_SLIMDIMONT_COMMAND,
     DEFAULT_STREME_COMMAND,
     resolve_command,
-    resolve_existing_path,
 )
 from .io import read_peak_signals
 from .pipeline import DeNovoPipeline
@@ -81,9 +84,10 @@ def create_arg_parser() -> argparse.ArgumentParser:
     discovery.add_argument("--streme-command")
     discovery.add_argument("--bamm-command")
     # SITEGA-DISABLED: discovery.add_argument("--sitega-command")
-    discovery.add_argument("--dimont-jar")
-    discovery.add_argument("--slim-jar")
-    discovery.add_argument("--java-command", default="java")
+    discovery.add_argument(
+        "--slimdimont-command",
+        help="slimdimont launcher; trains both the dimont and the slim model",
+    )
     discovery.add_argument("--java-xmx", default="4G")
     discovery.add_argument("--meme-objfun", default="classic")
     discovery.add_argument("--meme-mod", default="zoops")
@@ -93,13 +97,24 @@ def create_arg_parser() -> argparse.ArgumentParser:
     discovery.add_argument("--jstacs-position-tag", default="position")
     discovery.add_argument("--jstacs-value-tag", default="value")
     discovery.add_argument("--jstacs-bg-order", type=int, default=-1)
-    discovery.add_argument("--dimont-motif-order", type=int, default=0)
-    discovery.add_argument("--dimont-ess", type=float, default=4.0)
-    discovery.add_argument("--dimont-starts", type=int, default=20)
-    discovery.add_argument("--slim-motif-order", type=int, default=-5)
-    discovery.add_argument("--slim-starts", type=int, default=20)
     discovery.add_argument(
-        "--slim-modify", action=argparse.BooleanOptionalAction, default=True
+        "--dimont-order",
+        type=int,
+        default=0,
+        help=f"Markov order (0..{DIMONT_MAX_ORDER}) of the dimont motif model; "
+        "0 is a PWM",
+    )
+    discovery.add_argument(
+        "--slim-distance",
+        type=int,
+        default=5,
+        help="number of preceding positions a position of the slim (LSlim) "
+        "motif model may depend on (at least 1)",
+    )
+    discovery.add_argument("--jstacs-ess", type=float, default=4.0)
+    discovery.add_argument("--jstacs-starts", type=int, default=20)
+    discovery.add_argument(
+        "--jstacs-modify", action=argparse.BooleanOptionalAction, default=True
     )
     discovery.add_argument(
         "--signal-bed",
@@ -173,6 +188,22 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--signal-bed is only used by the dimont and slim tools")
     if args.signal_column is not None and args.signal_column < 5:
         parser.error("--signal-column must be 5 or greater")
+    if args.tool in ("dimont", "slim"):
+        try:
+            lengths = parse_range(args.length)
+        except ValueError as exc:
+            parser.error(f"--length: {exc}")
+        if min(lengths) < SLIMDIMONT_MIN_MOTIF_LENGTH:
+            parser.error(
+                f"--length must be at least {SLIMDIMONT_MIN_MOTIF_LENGTH} "
+                f"for {args.tool}"
+            )
+        if not 1 <= args.jstacs_starts <= MAX_JSTACS_STARTS:
+            parser.error(f"--jstacs-starts must be between 1 and {MAX_JSTACS_STARTS}")
+    if args.tool == "dimont" and not 0 <= args.dimont_order <= DIMONT_MAX_ORDER:
+        parser.error(f"--dimont-order must be between 0 and {DIMONT_MAX_ORDER}")
+    if args.tool == "slim" and args.slim_distance < 1:
+        parser.error("--slim-distance must be at least 1")
 
 
 def _command_exists(command: str) -> bool:
@@ -189,14 +220,12 @@ class CommandRequirement:
     env_var: str | None
 
 
-@dataclass(frozen=True)
-class JarRequirement:
-    """A JAR file a discovery tool resolves from CLI or an env variable."""
-
-    label: str
-    cli_attr: str
-    env_var: str
-
+_SLIMDIMONT_REQUIREMENT = CommandRequirement(
+    "SlimDimont",
+    DEFAULT_SLIMDIMONT_COMMAND,
+    "slimdimont_command",
+    "HORDEMOTIFS_SLIMDIMONT_COMMAND",
+)
 
 TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
     "streme": (
@@ -236,13 +265,8 @@ TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
     #     ),
     # ),
     # SITEGA-DISABLED-END
-    "dimont": (CommandRequirement("Java", "java", "java_command", None),),
-    "slim": (CommandRequirement("Java", "java", "java_command", None),),
-}
-
-TOOL_JARS: dict[str, tuple[JarRequirement, ...]] = {
-    "dimont": (JarRequirement("Dimont jar", "dimont_jar", "HORDEMOTIFS_DIMONT_JAR"),),
-    "slim": (JarRequirement("SlimDimont jar", "slim_jar", "HORDEMOTIFS_SLIM_JAR"),),
+    "dimont": (_SLIMDIMONT_REQUIREMENT,),
+    "slim": (_SLIMDIMONT_REQUIREMENT,),
 }
 
 
@@ -255,15 +279,6 @@ def check_dependencies(args: argparse.Namespace) -> None:
         )
         if not _command_exists(command):
             raise RuntimeError(f"{requirement.label} dependency missing: {command}")
-    for requirement in TOOL_JARS.get(args.tool, ()):
-        try:
-            resolve_existing_path(
-                getattr(args, requirement.cli_attr),
-                requirement.env_var,
-                requirement.label,
-            )
-        except FileNotFoundError as exc:
-            raise RuntimeError(str(exc)) from exc
 
 
 def _build_streme(args: argparse.Namespace) -> MotifDiscoveryTool:
@@ -294,32 +309,32 @@ def _read_signals(args: argparse.Namespace) -> dict[str, float] | None:
 
 def _build_dimont(args: argparse.Namespace) -> MotifDiscoveryTool:
     return DimontDiscoveryTool(
-        jar_path=args.dimont_jar,
-        java_command=args.java_command,
+        command=args.slimdimont_command,
+        order=args.dimont_order,
         java_xmx=args.java_xmx,
         threads=1,
         position_tag=args.jstacs_position_tag,
         value_tag=args.jstacs_value_tag,
         bg_order=args.jstacs_bg_order,
-        motif_order=args.dimont_motif_order,
-        ess=args.dimont_ess,
-        starts=args.dimont_starts,
+        ess=args.jstacs_ess,
+        starts=args.jstacs_starts,
+        modify=args.jstacs_modify,
         signals=_read_signals(args),
     )
 
 
 def _build_slim(args: argparse.Namespace) -> MotifDiscoveryTool:
     return SlimDiscoveryTool(
-        jar_path=args.slim_jar,
-        java_command=args.java_command,
+        command=args.slimdimont_command,
+        distance=args.slim_distance,
         java_xmx=args.java_xmx,
         threads=1,
         position_tag=args.jstacs_position_tag,
         value_tag=args.jstacs_value_tag,
         bg_order=args.jstacs_bg_order,
-        motif_order=args.slim_motif_order,
-        modify=args.slim_modify,
-        starts=args.slim_starts,
+        ess=args.jstacs_ess,
+        starts=args.jstacs_starts,
+        modify=args.jstacs_modify,
         signals=_read_signals(args),
     )
 

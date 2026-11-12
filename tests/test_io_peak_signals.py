@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+import logging
 import os
 
+import numpy as np
 import pytest
 
 from motifhorde.discovery import DimontDiscoveryTool, SlimDiscoveryTool
-from motifhorde.io import default_signal_column, read_peak_signals, write_jstacs_fasta
+from motifhorde.io import (
+    default_signal_column,
+    fill_non_acgt,
+    read_peak_signals,
+    write_jstacs_background,
+    write_jstacs_fasta,
+)
 
 NARROW_PEAK = (
     "track name=peaks\n"
@@ -121,6 +129,130 @@ def test_constant_signal_is_rejected_because_jstacs_cannot_use_it(tmp_path):
         )
 
 
+def _sequences(path):
+    return [line for line in path.read_text().splitlines() if not line.startswith(">")]
+
+
+def test_fill_leaves_a_sequence_without_unknown_symbols_alone():
+    row = np.array([0, 1, 2, 3, 0], dtype=np.uint8)
+
+    assert fill_non_acgt(row).tolist() == row.tolist()
+
+
+def test_fill_replaces_only_the_unknown_positions():
+    row = np.array([0, 4, 1, 4, 2, 3, 4], dtype=np.uint8)
+
+    filled = fill_non_acgt(row)
+
+    assert filled.max() <= 3
+    keep = row != 4
+    assert filled[keep].tolist() == row[keep].tolist()
+    assert row.tolist() == [0, 4, 1, 4, 2, 3, 4]  # the input is not modified
+
+
+def test_fill_draws_with_the_composition_of_the_same_sequence():
+    only_a = np.array([0] * 10 + [4] * 50, dtype=np.uint8)
+    assert set(fill_non_acgt(only_a).tolist()) == {0}
+
+    row = np.array([0] * 10 + [1] * 30 + [4] * 4000, dtype=np.uint8)
+    filled = fill_non_acgt(row)[40:]
+    assert set(filled.tolist()) == {0, 1}
+    assert abs(float(np.mean(filled == 1)) - 0.75) < 0.05
+
+
+def test_fill_depends_only_on_the_sequence():
+    # The same peak is filled the same way in every bootstrap task and in the
+    # final run, whatever its position in the file.
+    row = np.array([0, 4, 1, 4, 2, 4, 3, 4, 4, 4] * 20, dtype=np.uint8)
+
+    assert fill_non_acgt(row).tolist() == fill_non_acgt(row.copy()).tolist()
+
+
+def test_fill_rejects_a_sequence_without_a_nucleotide():
+    assert fill_non_acgt(np.array([4, 4, 4], dtype=np.uint8)) is None
+
+
+def test_jstacs_fasta_has_only_acgt(tmp_path):
+    source = _write(tmp_path, "fg.fa", ">a\nACGTNNRYAC\n>b\nTTGACCATGG\n")
+    output = tmp_path / "annotated.fa"
+
+    write_jstacs_fasta(os.fspath(source), os.fspath(output))
+
+    rows = _sequences(output)
+    assert rows[1] == "TTGACCATGG"
+    assert set(rows[0]) <= set("ACGT")
+    assert rows[0].startswith("ACGT") and rows[0].endswith("AC")
+
+
+def test_peaks_without_a_nucleotide_are_excluded_with_a_warning(tmp_path, caplog):
+    source = _write(tmp_path, "fg.fa", ">a\nACGT\n>b\nNNNN\n>c\nTTGA\n>d\nnnnn\n")
+    output = tmp_path / "annotated.fa"
+    signals = {"a": 5.0, "b": 9.0, "c": 3.0, "d": 7.0}
+
+    with caplog.at_level(logging.WARNING, logger="motifhorde.io"):
+        write_jstacs_fasta(os.fspath(source), os.fspath(output), signals=signals)
+
+    # The signals of the remaining peaks stay attached to their sequences.
+    assert _values(output) == ["5", "3"]
+    assert _sequences(output) == ["ACGT", "TTGA"]
+    message = "\n".join(record.getMessage() for record in caplog.records)
+    assert "2 of 4 peak sequences" in message
+    assert "'b'" in message and "'d'" in message
+
+
+def test_decreasing_signal_stays_strictly_decreasing_after_an_exclusion(tmp_path):
+    source = _write(tmp_path, "fg.fa", ">a\nACGT\n>b\nNNNN\n>c\nTTGA\n")
+    output = tmp_path / "annotated.fa"
+
+    write_jstacs_fasta(os.fspath(source), os.fspath(output))
+
+    values = [float(value) for value in _values(output)]
+    assert values == sorted(values, reverse=True) and len(set(values)) == 2
+
+
+def test_peaks_must_keep_two_different_signals_after_an_exclusion(tmp_path):
+    source = _write(tmp_path, "fg.fa", ">a\nACGT\n>b\nNNNN\n>c\nTTGA\n")
+
+    with pytest.raises(ValueError, match="constant"):
+        write_jstacs_fasta(
+            os.fspath(source),
+            os.fspath(tmp_path / "out.fa"),
+            signals={"a": 5.0, "b": 9.0, "c": 5.0},
+        )
+
+
+def test_all_peaks_without_a_nucleotide_is_an_error(tmp_path):
+    source = _write(tmp_path, "fg.fa", ">a\nNNNN\n>b\nNNNN\n")
+
+    with pytest.raises(ValueError, match="all peak sequences"):
+        write_jstacs_fasta(os.fspath(source), os.fspath(tmp_path / "out.fa"))
+
+
+def test_background_is_written_as_plain_fasta_with_unknown_symbols_filled(
+    tmp_path, caplog
+):
+    source = _write(tmp_path, "bg.fa", ">x y\nAAAANNAA\n>z\nNNNN\n>w\nCGCG\n")
+    output = tmp_path / "train.bg.fa"
+
+    with caplog.at_level(logging.WARNING, logger="motifhorde.io"):
+        write_jstacs_background(os.fspath(source), os.fspath(output))
+
+    assert output.read_text().splitlines() == [
+        ">background_0",
+        "AAAAAAAA",
+        ">background_1",
+        "CGCG",
+    ]
+    assert "1 of 3 background sequences" in caplog.text
+
+
+def test_all_background_sequences_without_a_nucleotide_is_an_error(tmp_path):
+    source = _write(tmp_path, "bg.fa", ">x\nNNNN\n")
+
+    with pytest.raises(ValueError, match="all background sequences"):
+        write_jstacs_background(os.fspath(source), os.fspath(tmp_path / "out.fa"))
+
+
 @pytest.mark.parametrize(
     ("tool_cls", "infix"),
     [(DimontDiscoveryTool, "dimont"), (SlimDiscoveryTool, "slim")],
@@ -130,16 +262,13 @@ def test_jstacs_adapters_write_the_signal_table_into_the_annotated_fasta(
 ):
     foreground = _write(tmp_path, "fg.fa", ">peak_a\nACGT\n>peak_b\nACGT\n")
     background = _write(tmp_path, "bg.fa", ">b\nTGCA\n")
-    jar = tmp_path / f"{infix}.jar"
-    jar.touch()
-    java = tmp_path / "java-fake"
-    # The fake JVM only needs to fail after the annotated FASTA was written.
-    java.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n")
-    java.chmod(0o755)
+    command = tmp_path / f"{infix}-fake"
+    # The fake tool only needs to fail after the annotated FASTA was written.
+    command.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n")
+    command.chmod(0o755)
     output = tmp_path / "out"
     tool = tool_cls(
-        jar_path=os.fspath(jar),
-        java_command=os.fspath(java),
+        command=os.fspath(command),
         signals={"peak_a": 1.5, "peak_b": 9.0},
     )
 
@@ -149,7 +278,10 @@ def test_jstacs_adapters_write_the_signal_table_into_the_annotated_fasta(
             os.fspath(background),
             os.fspath(output),
             1,
-            length=4,
+            length=6,
         )
 
+    # The annotated FASTA holds the peaks with their table signal; the
+    # background is a separate file handed to SlimDimont through bg=.
     assert _values(output / "train.annot.fa") == ["1.5", "9"]
+    assert (output / "train.bg.fa").read_text() == ">background_0\nTGCA\n"

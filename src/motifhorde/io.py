@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -17,6 +19,9 @@ _PEAK_SUFFIXES = {".narrowpeak", ".broadpeak"}
 _BED_NAME_COLUMN = 4
 # bedtools getfasta -name+ writes ``<name>::<chrom>:<start>-<end>(<strand>)``.
 _NAME_COORDINATES_SEPARATOR = "::"
+_NUCLEOTIDE_CODES = 4  # Mimosa codes A, C, G, T as 0-3 and everything else as 4.
+
+logger = logging.getLogger(__name__)
 
 
 def write_fasta(
@@ -94,12 +99,12 @@ def read_peak_signals(path: str | Path, column: int | None = None) -> dict[str, 
 def _sequence_signals(
     names: Sequence[str], signals: Mapping[str, float] | None
 ) -> list[float]:
-    """Return one Jstacs signal per sequence.
+    """Return one Jstacs signal per foreground sequence.
 
     Jstacs turns the signal into rank-based weights where a larger value means
-    higher confidence, and it rejects a constant annotation alphabet. Without a
-    table the signal strictly decreases along the file, which assumes the FASTA
-    is sorted from the strongest to the weakest peak.
+    higher confidence. Without a table the signal strictly decreases along the
+    file, which assumes the FASTA is sorted from the strongest to the weakest
+    peak.
     """
     if signals is None:
         return [float(len(names) - index) for index in range(len(names))]
@@ -118,12 +123,62 @@ def _sequence_signals(
             f"(for example {examples}); FASTA names must equal the BED name "
             f"column or its part before {_NAME_COORDINATES_SEPARATOR!r}"
         )
-    if len(set(values)) < 2:
-        raise ValueError(
-            "signal values are constant, which Jstacs rejects; choose another "
-            "signal column"
-        )
     return values
+
+
+def fill_non_acgt(row: np.ndarray) -> np.ndarray | None:
+    """Replace every symbol other than A, C, G, T by a random nucleotide.
+
+    Jstacs rejects any other symbol. The replacements are drawn with the
+    nucleotide frequencies of the same sequence, from a generator seeded by the
+    sequence itself, so a sequence is always filled the same way. Returns
+    ``None`` for a sequence without a single A, C, G, or T, whose frequencies
+    are undefined.
+    """
+    codes = np.asarray(row, dtype=np.uint8)
+    unknown = codes >= _NUCLEOTIDE_CODES
+    counts = np.bincount(codes[~unknown], minlength=_NUCLEOTIDE_CODES)
+    if counts.sum() == 0:
+        return None
+    if not unknown.any():
+        return codes
+    rng = np.random.default_rng(zlib.crc32(codes.tobytes()))
+    filled = codes.copy()
+    filled[unknown] = rng.choice(
+        _NUCLEOTIDE_CODES, size=int(unknown.sum()), p=counts / counts.sum()
+    )
+    return filled
+
+
+def _fill_records(
+    rows: Sequence[np.ndarray], names: Sequence[str], label: str
+) -> list[tuple[int, np.ndarray]]:
+    """Fill non-ACGT symbols and drop sequences without any nucleotide."""
+    kept: list[tuple[int, np.ndarray]] = []
+    dropped: list[str] = []
+    for index, (row, name) in enumerate(zip(rows, names, strict=True)):
+        filled = fill_non_acgt(row)
+        if filled is None:
+            dropped.append(name)
+        else:
+            kept.append((index, filled))
+    if dropped:
+        examples = ", ".join(repr(name) for name in dropped[:3])
+        logger.warning(
+            "%d of %d %s sequences contain no A, C, G, or T and are excluded "
+            "from the Jstacs input (for example %s)",
+            len(dropped),
+            len(rows),
+            label,
+            examples,
+        )
+    if not kept:
+        raise ValueError(f"all {label} sequences contain no A, C, G, or T")
+    return kept
+
+
+def _decode(row: np.ndarray) -> str:
+    return "".join(np.array(["A", "C", "G", "T"], dtype="U1")[row])
 
 
 def write_jstacs_fasta(
@@ -133,21 +188,44 @@ def write_jstacs_fasta(
     value_tag: str = "value",
     signals: Mapping[str, float] | None = None,
 ) -> None:
-    """Write FASTA records with Jstacs positional annotations.
+    """Write peak FASTA records with Jstacs positional annotations.
 
     ``signals`` maps peak names to signal values (see ``read_peak_signals``).
-    Without it the signal decreases along the file.
+    Without it the signal decreases along the file. Symbols other than A, C, G,
+    T are filled randomly (see ``fill_non_acgt``); peaks without any
+    nucleotide are excluded with a warning.
     """
     sequences, names = read_fasta(input_fasta)
     values = _sequence_signals(names, signals)
-    decoder = np.array(["A", "C", "G", "T", "N"], dtype="U1")
-
+    kept = _fill_records(list(sequences), names, "peak")
+    if len({values[index] for index, _ in kept}) < 2:
+        raise ValueError(
+            "signal values are constant, which Jstacs rejects; choose another "
+            "signal column"
+        )
     with open(output_fasta, "w", encoding="ascii") as handle:
-        for value, row in zip(values, sequences, strict=True):
-            clipped = np.clip(row, 0, 4)
+        for index, row in kept:
             center = len(row) // 2
-            handle.write(f"> {position_tag}: {center}; {value_tag}: {value:.10g}\n")
-            handle.write("".join(decoder[clipped]))
+            handle.write(
+                f"> {position_tag}: {center}; {value_tag}: {values[index]:.10g}\n"
+            )
+            handle.write(_decode(row))
+            handle.write("\n")
+
+
+def write_jstacs_background(input_fasta: str, output_fasta: str) -> None:
+    """Write the background FASTA that SlimDimont reads through ``bg=``.
+
+    SlimDimont gives these sequences zero weight for the bound class. Symbols
+    other than A, C, G, T are filled randomly (see ``fill_non_acgt``);
+    sequences without any nucleotide are excluded with a warning.
+    """
+    sequences, names = read_fasta(input_fasta)
+    kept = _fill_records(list(sequences), names, "background")
+    with open(output_fasta, "w", encoding="ascii") as handle:
+        for position, (_, row) in enumerate(kept):
+            handle.write(f">background_{position}\n")
+            handle.write(_decode(row))
             handle.write("\n")
 
 

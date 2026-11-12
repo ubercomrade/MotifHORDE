@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
+import logging
 import os
 import stat
 import subprocess
 
 import pytest
+from mimosa.errors import ModelFormatError
 
 from motifhorde.discovery import (
     BammDiscoveryTool,
@@ -13,8 +16,9 @@ from motifhorde.discovery import (
     SlimDiscoveryTool,
     StremeDiscoveryTool,
     _build_jstacs_args,
+    _jstacs_model_paths,
 )
-from motifhorde.external import resolve_command, resolve_existing_path, run_checked
+from motifhorde.external import resolve_command, run_checked
 from motifhorde.io import write_jstacs_fasta
 
 
@@ -53,34 +57,40 @@ def _meme_text(*names, length=4):
 def _inputs(tmp_path):
     foreground = tmp_path / "foreground.fa"
     background = tmp_path / "background.fa"
-    foreground.write_text(">f\nACGTACGT\n")
-    background.write_text(">b\nTGCATGCA\n")
+    foreground.write_text(">f1\nACGTACGT\n>f2\nTTGACCAT\n")
+    background.write_text(">b1\nTGCATGCA\n>b2\nGGATCCTA\n")
     return foreground, background
 
 
-def _dimont_xml():
+def _dimont_xml(length=1):
+    parameters = "".join(
+        f"<pos><parameter><symbol>{symbol}</symbol><value>0.25</value></parameter></pos>"
+        for symbol in range(4)
+    )
+    positions = "".join(
+        "<pos><parameterTree><root><treeElement>"
+        f"<contextPos>{position}</contextPos><pars>{parameters}</pars>"
+        "</treeElement></root></parameterTree></pos>"
+        for position in range(length)
+    )
     return (
         "<root><MarkovModelDiffSM><bayesianNetworkSF><trees>"
-        "<pos><parameterTree><root><treeElement><contextPos>0</contextPos>"
-        "<pars><pos><parameter><symbol>0</symbol><value>0.25</value></parameter>"
-        "</pos><pos><parameter><symbol>1</symbol><value>0.25</value></parameter>"
-        "</pos><pos><parameter><symbol>2</symbol><value>0.25</value></parameter>"
-        "</pos><pos><parameter><symbol>3</symbol><value>0.25</value></parameter>"
-        "</pos></pars></treeElement></root></parameterTree></pos>"
-        "</trees></bayesianNetworkSF></MarkovModelDiffSM></root>"
+        f"{positions}</trees></bayesianNetworkSF></MarkovModelDiffSM></root>"
     )
 
 
-def _slim_xml():
+def _slim_xml(length=6):
+    # SlimDimont needs a motif length of at least 6 (see SLIMDIMONT_MIN_MOTIF_LENGTH).
+    uniform = "<pos>0.25</pos>" * 4
     return (
-        "<root><SLIM><length>1</length>"
-        "<componentMixtureParameters><pos><pos>1</pos></pos>"
-        "</componentMixtureParameters>"
-        "<ancestorMixtureParameters><pos><pos><pos>1</pos></pos></pos>"
-        "</ancestorMixtureParameters>"
-        "<dependencyParameters><pos><pos><pos><pos>0.25</pos><pos>0.25</pos>"
-        "<pos>0.25</pos><pos>0.25</pos></pos></pos></pos>"
-        "</dependencyParameters></SLIM></root>"
+        f"<root><SLIM><length>{length}</length>"
+        "<componentMixtureParameters>"
+        + "<pos><pos>1</pos></pos>" * length
+        + "</componentMixtureParameters><ancestorMixtureParameters>"
+        + "<pos><pos><pos>1</pos></pos></pos>" * length
+        + "</ancestorMixtureParameters><dependencyParameters>"
+        + f"<pos><pos><pos>{uniform}</pos></pos></pos>" * length
+        + "</dependencyParameters></SLIM></root>"
     )
 
 
@@ -153,38 +163,260 @@ def test_bamm_runs_streme_then_reads_models(tmp_path):
     assert [(model.name, model.motif_length) for model in models] == [("Bamm-1", 4)]
 
 
+def _argv_writer(tmp_path, name, xml):
+    """A fake slimdimont that records its argv and input files, then writes a model."""
+    return _executable(
+        tmp_path / name,
+        "import json, pathlib, sys\n"
+        "args = dict(item.split('=', 1) for item in sys.argv[1:] if '=' in item)\n"
+        "home = pathlib.Path(args['home'])\n"
+        "home.joinpath('argv.json').write_text(json.dumps(sys.argv[1:]))\n"
+        "home.joinpath(args['infix'] + '-model-1.xml').write_text(" + repr(xml) + ")\n",
+    )
+
+
 @pytest.mark.parametrize(
-    ("tool_cls", "infix", "xml"),
+    ("tool", "kwargs", "infix", "motif_order", "xml"),
     [
-        (DimontDiscoveryTool, "dimont", _dimont_xml()),
-        (SlimDiscoveryTool, "slim", _slim_xml()),
+        (DimontDiscoveryTool, {}, "dimont", 0, _dimont_xml(6)),
+        (DimontDiscoveryTool, {"order": 2}, "dimont", 2, _dimont_xml(6)),
+        (SlimDiscoveryTool, {}, "slim", -5, _slim_xml(6)),
+        (SlimDiscoveryTool, {"distance": 3}, "slim", -3, _slim_xml(6)),
+    ],
+    ids=["dimont-pwm", "dimont-order-2", "slim-default", "slim-distance-3"],
+)
+def test_jstacs_adapters_run_slimdimont_with_the_sign_of_the_model(
+    tmp_path, tool, kwargs, infix, motif_order, xml
+):
+    foreground, background = _inputs(tmp_path)
+    command = _argv_writer(tmp_path, "slimdimont-fake", xml)
+    output = tmp_path / "out"
+
+    models = tool(command=os.fspath(command), **kwargs).discover(
+        os.fspath(foreground),
+        os.fspath(background),
+        os.fspath(output),
+        1,
+        length=6,
+    )
+
+    assert [(model.name, model.motif_length) for model in models] == [
+        (f"{infix.capitalize()}-1", 6)
+    ]
+    # The bioconda launcher takes JVM options first, then key=value arguments;
+    # there is no `java -jar` and no JAR path. data= and bg= are bare names
+    # because SlimDimont resolves them against home=.
+    argv = json.loads((output / "argv.json").read_text())
+    assert argv[:5] == [
+        "-Djava.awt.headless=true",
+        "-Xmx4G",
+        f"home={output}",
+        "data=train.annot.fa",
+        "bg=train.bg.fa",
+    ]
+    assert f"infix={infix}" in argv
+    assert f"motifOrder={motif_order}" in argv
+    assert "modify=true" in argv
+    assert "ess=4.0" in argv
+    assert not any("jar" in item for item in argv)
+    # The background is not merged into the peaks: it goes through bg=.
+    peaks = (output / "train.annot.fa").read_text().splitlines()
+    assert peaks[1::2] == ["ACGTACGT", "TTGACCAT"]
+    assert (output / "train.bg.fa").read_text().splitlines()[1::2] == [
+        "TGCATGCA",
+        "GGATCCTA",
+    ]
+
+
+def test_jstacs_adapters_pass_the_tuning_options(tmp_path):
+    foreground, background = _inputs(tmp_path)
+    command = _argv_writer(tmp_path, "slimdimont-fake", _slim_xml(6))
+    output = tmp_path / "out"
+
+    SlimDiscoveryTool(
+        command=os.fspath(command),
+        java_xmx="2G",
+        threads=3,
+        bg_order=1,
+        ess=2.5,
+        starts=7,
+        modify=False,
+    ).discover(
+        os.fspath(foreground), os.fspath(background), os.fspath(output), 1, length=6
+    )
+
+    argv = json.loads((output / "argv.json").read_text())
+    for item in ("-Xmx2G", "bgOrder=1", "ess=2.5", "starts=7", "modify=false"):
+        assert item in argv
+    assert argv[-1] == "threads=3"
+
+
+def test_jstacs_adapters_share_one_command_variable(tmp_path, monkeypatch):
+    foreground, background = _inputs(tmp_path)
+    command = _executable(tmp_path / "env-fake", "import sys\nsys.exit(5)\n")
+    monkeypatch.setenv("HORDEMOTIFS_SLIMDIMONT_COMMAND", os.fspath(command))
+
+    for tool in (DimontDiscoveryTool, SlimDiscoveryTool):
+        with pytest.raises(RuntimeError, match="env-fake") as error:
+            tool().discover(
+                os.fspath(foreground),
+                os.fspath(background),
+                os.fspath(tmp_path / "out"),
+                1,
+                length=6,
+            )
+        assert "Return code: 5" in str(error.value)
+
+
+@pytest.mark.parametrize("tool", [DimontDiscoveryTool, SlimDiscoveryTool])
+def test_jstacs_adapters_reject_lengths_below_six_before_running(tmp_path, tool):
+    foreground, background = _inputs(tmp_path)
+    marker = tmp_path / "ran"
+    command = _executable(
+        tmp_path / "slimdimont-fake",
+        f"import pathlib\npathlib.Path({os.fspath(marker)!r}).touch()\n",
+    )
+
+    with pytest.raises(ValueError, match="at least 6, got 5"):
+        tool(command=os.fspath(command)).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=5,
+        )
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    ("tool", "kwargs", "xml"),
+    [
+        (DimontDiscoveryTool, {}, _dimont_xml(6)),
+        (SlimDiscoveryTool, {}, _slim_xml(6)),
     ],
     ids=["dimont", "slim"],
 )
-def test_jstacs_adapters_use_fake_process_and_mimosa_reader(
-    tmp_path, tool_cls, infix, xml
-):
+def test_jstacs_adapters_reject_a_model_of_another_length(tmp_path, tool, kwargs, xml):
     foreground, background = _inputs(tmp_path)
-    jar = tmp_path / f"{infix}.jar"
-    jar.touch()
-    java = _executable(
-        tmp_path / "java-fake",
+    command = _argv_writer(tmp_path, "slimdimont-fake", xml)
+
+    with pytest.raises(ValueError, match="has length 6, expected 8"):
+        tool(command=os.fspath(command), **kwargs).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=8,
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool", "xml"),
+    [
+        (DimontDiscoveryTool, _slim_xml(6)),
+        (SlimDiscoveryTool, _dimont_xml(6)),
+    ],
+    ids=["dimont-reads-slim-xml", "slim-reads-markov-xml"],
+)
+def test_jstacs_adapters_reject_a_model_of_the_other_kind(tmp_path, tool, xml):
+    foreground, background = _inputs(tmp_path)
+    command = _argv_writer(tmp_path, "slimdimont-fake", xml)
+
+    with pytest.raises(ModelFormatError):
+        tool(command=os.fspath(command)).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=6,
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool", "kwargs", "message"),
+    [
+        (DimontDiscoveryTool, {"order": -1}, "Dimont order"),
+        (DimontDiscoveryTool, {"order": 4}, "Dimont order"),
+        (DimontDiscoveryTool, {"order": True}, "Dimont order"),
+        (DimontDiscoveryTool, {"order": 1.5}, "Dimont order"),
+        (SlimDiscoveryTool, {"distance": 0}, "Slim distance"),
+        (SlimDiscoveryTool, {"distance": -5}, "Slim distance"),
+        (SlimDiscoveryTool, {"distance": True}, "Slim distance"),
+        (DimontDiscoveryTool, {"starts": 0}, "starts"),
+        (SlimDiscoveryTool, {"starts": 101}, "starts"),
+    ],
+)
+def test_jstacs_adapters_validate_their_options(tool, kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        tool(**kwargs)
+
+
+def test_jstacs_models_are_read_by_model_number(tmp_path):
+    # Model 10 follows model 2; other XML files are not models.
+    for name in (
+        "dimont-model-10.xml",
+        "dimont-model-2.xml",
+        "dimont-model-1.xml",
+        "dimont-pwm-1.xml",
+        "dimont-model-0.xml",
+        "slim-model-3.xml",
+        "other.xml",
+    ):
+        (tmp_path / name).write_text("<root/>")
+
+    assert [
+        os.path.basename(path)
+        for path in _jstacs_model_paths(os.fspath(tmp_path), "dimont")
+    ] == ["dimont-model-1.xml", "dimont-model-2.xml", "dimont-model-10.xml"]
+
+
+def test_jstacs_run_without_model_files_is_an_error(tmp_path):
+    foreground, background = _inputs(tmp_path)
+    command = _executable(
+        tmp_path / "slimdimont-fake",
         "import pathlib, sys\n"
         "args = dict(item.split('=', 1) for item in sys.argv[1:] if '=' in item)\n"
-        "home = pathlib.Path(args['home'])\n"
-        "home.joinpath(args['infix'] + '.xml').write_text(" + repr(xml) + ")\n",
+        "pathlib.Path(args['home'], 'slim.xml').write_text('<root/>')\n",
     )
 
-    models = tool_cls(jar_path=os.fspath(jar), java_command=os.fspath(java)).discover(
-        os.fspath(foreground),
-        os.fspath(background),
-        os.fspath(tmp_path / "out"),
-        1,
-        length=1,
-    )
+    with pytest.raises(FileNotFoundError, match="slim-model-<N>.xml"):
+        SlimDiscoveryTool(command=os.fspath(command)).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=6,
+        )
 
-    assert len(models) == 1
-    assert models[0].motif_length == 1
+
+def test_jstacs_adapters_fill_unknown_symbols_and_exclude_sequences_without_any(
+    tmp_path, caplog
+):
+    foreground = tmp_path / "fg.fa"
+    foreground.write_text(">p1\nACGTNNNNAC\n>p2\nNNNNNNNNNN\n>p3\nTTGACCATGG\n")
+    background = tmp_path / "bg.fa"
+    background.write_text(">b1\nNNNNNNNNNN\n>b2\nAAAAANNNNN\n")
+    command = _argv_writer(tmp_path, "slimdimont-fake", _slim_xml(6))
+    output = tmp_path / "out"
+
+    with caplog.at_level(logging.WARNING, logger="motifhorde.io"):
+        SlimDiscoveryTool(command=os.fspath(command)).discover(
+            os.fspath(foreground), os.fspath(background), os.fspath(output), 1, length=6
+        )
+
+    peaks = (output / "train.annot.fa").read_text().splitlines()
+    background_rows = (output / "train.bg.fa").read_text().splitlines()
+    assert len(peaks) == 4  # p2 consists of N only and is excluded
+    assert peaks[1].startswith("ACGT") and peaks[1].endswith("AC")
+    assert peaks[3] == "TTGACCATGG"
+    assert background_rows == [">background_0", "AAAAAAAAAA"]
+    for row in (peaks[1], peaks[3], background_rows[1]):
+        assert set(row) <= set("ACGT")
+    warnings = [record.getMessage() for record in caplog.records]
+    assert any(
+        "1 of 3 peak sequences" in message and "'p2'" in message for message in warnings
+    )
+    assert any("1 of 2 background sequences" in message for message in warnings)
 
 
 def test_discovery_rejects_wrong_meme_length(tmp_path):
@@ -235,11 +467,6 @@ def test_resolvers_use_cli_then_environment_then_path(tmp_path, monkeypatch):
     assert resolve_command("tool", env_var="HORDEMOTIFS_TEST_COMMAND") == os.fspath(
         path
     )
-    assert resolve_existing_path(
-        os.fspath(cli), "HORDEMOTIFS_TEST_JAR", "jar"
-    ) == os.fspath(cli)
-    monkeypatch.setenv("HORDEMOTIFS_TEST_JAR", os.fspath(env))
-    assert resolve_existing_path(None, "HORDEMOTIFS_TEST_JAR", "jar") == os.fspath(env)
 
 
 def test_jstacs_fasta_and_single_internal_thread(tmp_path):
@@ -254,18 +481,20 @@ def test_jstacs_fasta_and_single_internal_thread(tmp_path):
     assert lines[2] == "> position: 2; value: 1"
 
     args = _build_jstacs_args(
-        "java",
+        "slimdimont",
         "4G",
-        "tool.jar",
         "out",
         "train.annot.fa",
+        "train.bg.fa",
         "dimont",
         8,
         "position",
         "value",
         -1,
         0,
+        4.0,
         20,
+        True,
         1,
     )
     assert args[-1] == "threads=1"

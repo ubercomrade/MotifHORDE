@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 # SITEGA-DISABLED: import json
-import glob
 import logging
 import os
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -18,14 +18,24 @@ from .external import (
     DEFAULT_BAMM_COMMAND,
     DEFAULT_MEME_COMMAND,
     # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
+    DEFAULT_SLIMDIMONT_COMMAND,
     DEFAULT_STREME_COMMAND,
     resolve_command,
-    resolve_existing_path,
     run_checked,
 )
-from .io import write_jstacs_fasta
+from .io import write_jstacs_background, write_jstacs_fasta
 
 logger = logging.getLogger(__name__)
+
+# SlimDimont (Jstacs 2.4.1) seeds its motifs with 7-mers and centres each seed in
+# the motif window with offset (length - 7) // 2 rounded toward zero. Below
+# length 6 the offset is negative and SlimDimont crashes with "Illegal start
+# position: start=-1".
+SLIMDIMONT_MIN_MOTIF_LENGTH = 6
+# Jstacs limits the Markov order of the motif model to 3 and the number of
+# pre-optimization starts to 1..100.
+DIMONT_MAX_ORDER = 3
+MAX_JSTACS_STARTS = 100
 
 
 class MotifDiscoveryTool(ABC):
@@ -151,12 +161,23 @@ def _run_streme(
     return output
 
 
-def _existing_xml_paths(output_dir: str, patterns: list[str]) -> list[str]:
-    for pattern in patterns:
-        paths = sorted(glob.glob(os.path.join(output_dir, pattern)))
-        if paths:
-            return paths
-    raise FileNotFoundError(f"No XML model output found in {output_dir}")
+def _jstacs_model_paths(output_dir: str, infix: str) -> list[str]:
+    """Return the ``<infix>-model-<N>.xml`` files of a Jstacs run ordered by N.
+
+    Dimont also writes ``<infix>-pwm-<N>.xml`` next to its models, so other
+    XML files in the directory are not models.
+    """
+    pattern = re.compile(rf"{re.escape(infix)}-model-([1-9][0-9]*)\.xml")
+    numbered = sorted(
+        (int(match.group(1)), os.path.join(output_dir, name))
+        for name in os.listdir(output_dir)
+        if (match := pattern.fullmatch(name))
+    )
+    if not numbered:
+        raise FileNotFoundError(
+            f"No {infix}-model-<N>.xml output found in {output_dir}"
+        )
+    return [path for _, path in numbered]
 
 
 def _read_xml_models(
@@ -331,51 +352,25 @@ class BammDiscoveryTool(MotifDiscoveryTool):
         return motifs
 
 
+def _require_int_in_range(name: str, value: object, low: int, high: int | None):
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < low
+        or (high is not None and value > high)
+    ):
+        bounds = f"at least {low}" if high is None else f"between {low} and {high}"
+        raise ValueError(f"{name} must be an integer {bounds}, got {value!r}")
+    return value
+
+
 def _build_jstacs_args(
-    java_command: str,
+    command: str,
     java_xmx: str,
-    jar_path: str,
     output_dir: str,
     data_name: str,
-    tool_name: str,
-    length: int,
-    position_tag: str,
-    value_tag: str,
-    bg_order: int,
-    motif_order: int,
-    starts: int,
-    threads: int | None,
-    extra: list[str] | None = None,
-) -> list[str]:
-    args = [
-        java_command,
-        "-Djava.awt.headless=true",
-        f"-Xmx{java_xmx}",
-        "-jar",
-        jar_path,
-        f"home={output_dir}",
-        f"data={data_name}",
-        f"infix={tool_name}",
-        f"position={position_tag}",
-        f"value={value_tag}",
-        f"motifWidth={length}",
-        f"motifOrder={motif_order}",
-        f"bgOrder={bg_order}",
-        f"starts={starts}",
-    ]
-    if extra:
-        args.extend(extra)
-    if threads is not None:
-        args.append(f"threads={threads}")
-    return args
-
-
-def _build_dimont_args(
-    java_command: str,
-    java_xmx: str,
-    jar_path: str,
-    output_dir: str,
-    data_name: str,
+    background_name: str,
+    infix: str,
     length: int,
     position_tag: str,
     value_tag: str,
@@ -383,85 +378,73 @@ def _build_dimont_args(
     motif_order: int,
     ess: float,
     starts: int,
-    threads: int | None,
-) -> list[str]:
-    return _build_jstacs_args(
-        java_command,
-        java_xmx,
-        jar_path,
-        output_dir,
-        data_name,
-        "dimont",
-        length,
-        position_tag,
-        value_tag,
-        bg_order,
-        motif_order,
-        starts,
-        threads,
-        extra=[f"ess={ess}"],
-    )
-
-
-def _build_slim_args(
-    java_command: str,
-    java_xmx: str,
-    jar_path: str,
-    output_dir: str,
-    data_name: str,
-    length: int,
-    position_tag: str,
-    value_tag: str,
-    bg_order: int,
-    motif_order: int,
     modify: bool,
-    starts: int,
     threads: int | None,
 ) -> list[str]:
-    return _build_jstacs_args(
-        java_command,
-        java_xmx,
-        jar_path,
-        output_dir,
-        data_name,
-        "slim",
-        length,
-        position_tag,
-        value_tag,
-        bg_order,
-        motif_order,
-        starts,
-        threads,
-        extra=[f"modify={str(modify).lower()}"],
-    )
+    # The bioconda launcher passes leading -D and -Xmx options to the JVM and
+    # the key=value arguments to SlimDimont unchanged. SlimDimont resolves
+    # data= and bg= against home=, so both are bare file names.
+    args = [
+        command,
+        "-Djava.awt.headless=true",
+        f"-Xmx{java_xmx}",
+        f"home={output_dir}",
+        f"data={data_name}",
+        f"bg={background_name}",
+        f"infix={infix}",
+        f"position={position_tag}",
+        f"value={value_tag}",
+        f"motifWidth={length}",
+        f"motifOrder={motif_order}",
+        f"bgOrder={bg_order}",
+        f"ess={ess}",
+        f"starts={starts}",
+        f"modify={str(modify).lower()}",
+    ]
+    if threads is not None:
+        args.append(f"threads={threads}")
+    return args
 
 
-class DimontDiscoveryTool(MotifDiscoveryTool):
+class _SlimDimontTool(MotifDiscoveryTool):
+    """Train a motif model with ``slimdimont``.
+
+    Subclasses choose the model: SlimDimont builds a Markov model for a
+    ``motifOrder`` of 0 or more and a LSlim model for a negative one, so the
+    subclass supplies the sign. The background FASTA goes to SlimDimont's own
+    ``bg=`` input; it is not merged into the peaks.
+    """
+
+    model_format: str
+    prefix: str
+
     def __init__(
         self,
-        jar_path: str | None = None,
-        java_command: str = "java",
-        java_xmx: str = "4G",
-        threads: int | None = 1,
-        position_tag: str = "position",
-        value_tag: str = "value",
-        bg_order: int = -1,
-        motif_order: int = 0,
-        ess: float = 4.0,
-        starts: int = 20,
-        signals: Mapping[str, float] | None = None,
+        name: str,
+        motif_order: int,
+        command: str | None,
+        java_xmx: str,
+        threads: int | None,
+        position_tag: str,
+        value_tag: str,
+        bg_order: int,
+        ess: float,
+        starts: int,
+        modify: bool,
+        signals: Mapping[str, float] | None,
     ) -> None:
-        super().__init__("dimont")
-        self.jar_path = jar_path
-        self.java_command = java_command
+        super().__init__(name)
+        _require_int_in_range("starts", starts, 1, MAX_JSTACS_STARTS)
+        self.motif_order = motif_order
+        self.command = command
         self.java_xmx = java_xmx
         self.threads = threads
         self.position_tag = position_tag
         self.value_tag = value_tag
         self.bg_order = bg_order
-        self.motif_order = motif_order
         self.ess = ess
         self.starts = starts
+        self.modify = modify
         self.signals = signals
 
     def discover(
@@ -469,12 +452,19 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
     ) -> list[MotifModel]:
         _require_number_of_motifs(number_of_motifs)
         length = _require_length(kwargs)
+        if length < SLIMDIMONT_MIN_MOTIF_LENGTH:
+            raise ValueError(
+                f"{self.prefix} motif length must be at least "
+                f"{SLIMDIMONT_MIN_MOTIF_LENGTH}, got {length}"
+            )
         os.makedirs(output_dir, exist_ok=True)
-        jar_path = resolve_existing_path(
-            self.jar_path, "HORDEMOTIFS_DIMONT_JAR", "Dimont jar"
+        executable = resolve_command(
+            DEFAULT_SLIMDIMONT_COMMAND,
+            explicit=self.command,
+            env_var="HORDEMOTIFS_SLIMDIMONT_COMMAND",
         )
-        java = resolve_command(self.java_command)
         data_name = "train.annot.fa"
+        background_name = "train.bg.fa"
         write_jstacs_fasta(
             foreground,
             os.path.join(output_dir, data_name),
@@ -482,13 +472,15 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
             self.value_tag,
             self.signals,
         )
+        write_jstacs_background(background, os.path.join(output_dir, background_name))
         run_checked(
-            _build_dimont_args(
-                java,
+            _build_jstacs_args(
+                executable,
                 self.java_xmx,
-                jar_path,
                 output_dir,
                 data_name,
+                background_name,
+                self.name,
                 length,
                 self.position_tag,
                 self.value_tag,
@@ -496,87 +488,90 @@ class DimontDiscoveryTool(MotifDiscoveryTool):
                 self.motif_order,
                 self.ess,
                 self.starts,
+                self.modify,
                 self.threads,
             )
         )
         return _read_xml_models(
-            _existing_xml_paths(output_dir, ["*dimont*.xml", "*Dimont*.xml", "*.xml"]),
-            "dimont",
-            "Dimont",
+            _jstacs_model_paths(output_dir, self.name),
+            self.model_format,
+            self.prefix,
             number_of_motifs,
             expected_length=length,
         )
 
 
-class SlimDiscoveryTool(MotifDiscoveryTool):
+class DimontDiscoveryTool(_SlimDimontTool):
+    """SlimDimont with a PWM (``order`` 0) or inhomogeneous Markov motif model."""
+
+    model_format = "dimont"
+    prefix = "Dimont"
+
     def __init__(
         self,
-        jar_path: str | None = None,
-        java_command: str = "java",
+        command: str | None = None,
+        order: int = 0,
         java_xmx: str = "4G",
         threads: int | None = 1,
         position_tag: str = "position",
         value_tag: str = "value",
         bg_order: int = -1,
-        motif_order: int = -5,
-        modify: bool = True,
+        ess: float = 4.0,
         starts: int = 20,
+        modify: bool = True,
         signals: Mapping[str, float] | None = None,
     ) -> None:
-        super().__init__("slim")
-        self.jar_path = jar_path
-        self.java_command = java_command
-        self.java_xmx = java_xmx
-        self.threads = threads
-        self.position_tag = position_tag
-        self.value_tag = value_tag
-        self.bg_order = bg_order
-        self.motif_order = motif_order
-        self.modify = modify
-        self.starts = starts
-        self.signals = signals
+        _require_int_in_range("Dimont order", order, 0, DIMONT_MAX_ORDER)
+        super().__init__(
+            "dimont",
+            order,
+            command,
+            java_xmx,
+            threads,
+            position_tag,
+            value_tag,
+            bg_order,
+            ess,
+            starts,
+            modify,
+            signals,
+        )
 
-    def discover(
-        self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
-    ) -> list[MotifModel]:
-        _require_number_of_motifs(number_of_motifs)
-        length = _require_length(kwargs)
-        os.makedirs(output_dir, exist_ok=True)
-        jar_path = resolve_existing_path(
-            self.jar_path, "HORDEMOTIFS_SLIM_JAR", "SlimDimont jar"
-        )
-        java = resolve_command(self.java_command)
-        data_name = "train.annot.fa"
-        write_jstacs_fasta(
-            foreground,
-            os.path.join(output_dir, data_name),
-            self.position_tag,
-            self.value_tag,
-            self.signals,
-        )
-        run_checked(
-            _build_slim_args(
-                java,
-                self.java_xmx,
-                jar_path,
-                output_dir,
-                data_name,
-                length,
-                self.position_tag,
-                self.value_tag,
-                self.bg_order,
-                self.motif_order,
-                self.modify,
-                self.starts,
-                self.threads,
-            )
-        )
-        return _read_xml_models(
-            _existing_xml_paths(output_dir, ["*slim*.xml", "*Slim*.xml", "*.xml"]),
+
+class SlimDiscoveryTool(_SlimDimontTool):
+    """SlimDimont with a LSlim motif model over ``distance`` preceding positions."""
+
+    model_format = "slim"
+    prefix = "Slim"
+
+    def __init__(
+        self,
+        command: str | None = None,
+        distance: int = 5,
+        java_xmx: str = "4G",
+        threads: int | None = 1,
+        position_tag: str = "position",
+        value_tag: str = "value",
+        bg_order: int = -1,
+        ess: float = 4.0,
+        starts: int = 20,
+        modify: bool = True,
+        signals: Mapping[str, float] | None = None,
+    ) -> None:
+        _require_int_in_range("Slim distance", distance, 1, None)
+        super().__init__(
             "slim",
-            "Slim",
-            number_of_motifs,
-            expected_length=length,
+            -distance,
+            command,
+            java_xmx,
+            threads,
+            position_tag,
+            value_tag,
+            bg_order,
+            ess,
+            starts,
+            modify,
+            signals,
         )
 
 

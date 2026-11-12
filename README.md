@@ -9,7 +9,9 @@ validation, Mimosa profile comparison, and portable result export.
 - `mimosa-tool>=2.0.0,<2.1`;
 - external discovery programs on `PATH` or supplied explicitly.
 
-The conda-first environment includes MEME Suite and `bammmotif2`:
+The conda-first environment installs every discovery program from Bioconda:
+MEME Suite (`streme`, `meme`), `bammmotif2` (`BaMMmotif`), and `dimont`
+(`slimdimont`, which brings its own OpenJDK):
 
 ```bash
 conda env create -f environment.yml
@@ -17,8 +19,8 @@ conda activate motifhorde
 uv sync --locked
 ```
 
-Dimont and SlimDimont are external processes. MotifHORDE does not ship their
-JARs, native code, or model artifacts.
+All discovery programs are external processes. MotifHORDE does not ship their
+binaries, JARs, or model artifacts.
 
 ## CLI
 
@@ -28,8 +30,7 @@ The four positional arguments are stable:
 motifhorde FOREGROUND.fa BACKGROUND.fa PROMOTERS.fa OUTPUT_DIR
 ```
 
-Supported tools are `streme`, `meme`, `bamm`, `dimont`, and `slim`. SiteGA is
-temporarily disabled and is not available from the CLI or the Python API.
+Supported tools are `streme`, `meme`, `bamm`, `dimont`, and `slim`. 
 For example:
 
 ```bash
@@ -62,7 +63,24 @@ motifhorde peaks.fa background.fa promoters.fa output/ \
 ```
 SITEGA-DISABLED-END -->
 
-Dimont and SlimDimont weight sequences by a per-sequence signal: a larger value
+`--tool dimont` and `--tool slim` train with the same program, `slimdimont` from
+the Bioconda `dimont` package, and differ in the motif model. MotifHORDE sets the
+sign of SlimDimont's `motifOrder` from the tool you choose:
+
+| Tool | Motif model | Option | `motifOrder` |
+| --- | --- | --- | --- |
+| `dimont` | PWM or inhomogeneous Markov model | `--dimont-order 0..3` (default 0, a PWM) | the order |
+| `slim` | LSlim: each position may depend on one of the preceding positions | `--slim-distance N` (default 5, at least 1) | minus the distance |
+
+`--tool dimont` is therefore SlimDimont with a Markov motif model, not the
+separate Dimont program: the seeding, the optimization, and the motif width
+differ from it. SlimDimont keeps the requested width, so `--length` is the
+model length for both tools; it must be at least 6. `--jstacs-ess` (default 4),
+`--jstacs-starts` (1 to 100, default 20), `--jstacs-bg-order`,
+`--jstacs-modify`/`--no-jstacs-modify`, and `--java-xmx` (default `4G`) apply to
+both tools.
+
+SlimDimont weights sequences by a per-sequence signal: a larger value
 means higher confidence that the sequence is bound. Pass the peak table with
 `--signal-bed peaks.narrowPeak` to use the real signal. It is read from column 7
 (`signalValue`) of `.narrowPeak` and `.broadPeak` files and from column 5
@@ -73,6 +91,19 @@ foreground FASTA names or their part before `::` (the form written by
 `--signal-bed` the signal decreases along the foreground FASTA, so the file
 must be sorted from the strongest peak to the weakest.
 
+The background FASTA is passed to SlimDimont as its own negative input
+(`bg=`), not merged into the peaks. Every background sequence has zero weight
+for the bound class and a uniform position distribution. The peak weights are
+ranked among the peaks only, so the background does not change them. In
+bootstrap tasks each half of the peaks is trained with the whole background.
+
+SlimDimont accepts only A, C, G, and T. Any other symbol (`N`, IUPAC codes) in
+the peaks or the background is replaced by a random nucleotide drawn with the
+nucleotide frequencies of the same sequence; the same sequence is always filled
+the same way. A sequence without a single A, C, G, or T is excluded from the
+SlimDimont input with a warning. Motif evaluation and comparison use the
+original sequences.
+
 Executable resolution is CLI option, environment variable, then `PATH`:
 
 | Tool | CLI option | Environment variable |
@@ -80,8 +111,9 @@ Executable resolution is CLI option, environment variable, then `PATH`:
 | MEME | `--meme-command` | `HORDEMOTIFS_MEME_COMMAND` |
 | STREME | `--streme-command` | `HORDEMOTIFS_STREME_COMMAND` |
 | BaMM | `--bamm-command` | `HORDEMOTIFS_BAMM_COMMAND` |
-| Dimont JAR | `--dimont-jar` | `HORDEMOTIFS_DIMONT_JAR` |
-| SlimDimont JAR | `--slim-jar` | `HORDEMOTIFS_SLIM_JAR` |
+| SlimDimont (`dimont` and `slim`) | `--slimdimont-command` | `HORDEMOTIFS_SLIMDIMONT_COMMAND` |
+
+The default commands are `streme`, `meme`, `BaMMmotif`, and `slimdimont`.
 
 ## Output
 

@@ -10,6 +10,9 @@ import subprocess
 DEFAULT_MEME_COMMAND = "meme"
 DEFAULT_STREME_COMMAND = "streme"
 DEFAULT_BAMM_COMMAND = "BaMMmotif"
+# Launcher of the bioconda ``dimont`` package; it trains both the ``dimont`` and
+# the ``slim`` model.
+DEFAULT_SLIMDIMONT_COMMAND = "slimdimont"
 # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND = "sitega"
 
 
@@ -31,20 +34,6 @@ def resolve_command(
         return path_value
 
     return command_name
-
-
-def resolve_existing_path(
-    cli_value: str | None,
-    env_var: str,
-    label: str,
-) -> str:
-    """Resolve a file path and require that it exists."""
-    path = cli_value or os.environ.get(env_var)
-    if not path:
-        raise FileNotFoundError(f"{label} requires a CLI path or {env_var}")
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"{label} not found: {path}")
-    return path
 
 
 def run_checked(args: list[str], cwd: str | None = None) -> subprocess.CompletedProcess:
