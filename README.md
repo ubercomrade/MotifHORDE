@@ -141,8 +141,8 @@ MotifHORDE-specific helpers are limited to external discovery adapters,
 evaluation, orchestration, discovery FASTA variants, and combined MEME PFM
 export. There is no `GenericModel`, pickle loader, or Tomtom comparator.
 
-See [MIGRATION.md](MIGRATION.md) for removed Python APIs and the 0.2 output,
-null-bundle, and MEME contracts.
+See [MIGRATION.md](MIGRATION.md) for removed Python APIs and changes to
+comparison, output, and null-bundle contracts.
 
 ## Development checks
 
