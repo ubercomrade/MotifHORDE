@@ -7,6 +7,7 @@ import os
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import isfinite
 
 from .discovery import (
     DIMONT_MAX_ORDER,
@@ -143,13 +144,23 @@ def create_arg_parser() -> argparse.ArgumentParser:
         default="pauROC",
     )
 
-    comparison = parser.add_argument_group("Mimosa profile comparison")
+    comparison = parser.add_argument_group("motif comparison")
     comparison.add_argument(
-        "--comparison-criterion", choices=["score", "p-value"], default="score"
+        "--comparison-backend", choices=["mimosa", "tomtom"], default="mimosa"
+    )
+    comparison.add_argument(
+        "--comparison-criterion",
+        choices=["score", "p-value"],
+        help="default: score for Mimosa; BH-adjusted p-value for Tomtom",
     )
     comparison.add_argument("--comparison-threshold", type=float)
-    comparison.add_argument("--mimosa-search-range", type=int, default=10)
+    comparison.add_argument(
+        "--mimosa-search-range",
+        type=int,
+        help="Mimosa alignment search range (default: 10)",
+    )
     comparison.add_argument("--mimosa-null-distribution")
+    comparison.add_argument("--tomtom-command")
 
     other = parser.add_argument_group("other")
     other.add_argument("--jobs", type=int, default=1)
@@ -174,10 +185,39 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error("--nmotifs must be positive")
     if not 0 <= args.fpr <= 1:
         parser.error("--fpr must lie in [0, 1]")
-    if args.comparison_criterion == "p-value" and not args.mimosa_null_distribution:
+    args.comparison_criterion = args.comparison_criterion or (
+        "p-value" if args.comparison_backend == "tomtom" else "score"
+    )
+    if args.comparison_backend == "tomtom":
+        if args.comparison_criterion != "p-value":
+            parser.error("Tomtom requires --comparison-criterion p-value")
+        if (
+            args.mimosa_null_distribution is not None
+            or args.mimosa_search_range is not None
+        ):
+            parser.error(
+                "Tomtom does not accept --mimosa-null-distribution or --mimosa-search-range"
+            )
+    elif args.tomtom_command is not None:
+        parser.error("--tomtom-command requires --comparison-backend tomtom")
+    if (
+        args.comparison_backend == "mimosa"
+        and args.comparison_criterion == "p-value"
+        and not args.mimosa_null_distribution
+    ):
         parser.error(
             "--comparison-criterion p-value requires --mimosa-null-distribution"
         )
+    if args.mimosa_search_range is not None and args.mimosa_search_range < 0:
+        parser.error("--mimosa-search-range must be non-negative")
+    if args.comparison_threshold is not None:
+        if not isfinite(args.comparison_threshold):
+            parser.error("--comparison-threshold must be finite")
+        if (
+            args.comparison_criterion == "p-value"
+            and not 0 <= args.comparison_threshold <= 1
+        ):
+            parser.error("p-value --comparison-threshold must lie in [0, 1]")
     # SITEGA-DISABLED: SiteGA --lpd validation
     # if args.tool == "sitega" and not 1 <= args.lpd <= 6:
     #     parser.error("--lpd must be between 1 and 6")
@@ -271,7 +311,14 @@ TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
 
 
 def check_dependencies(args: argparse.Namespace) -> None:
-    for requirement in TOOL_COMMANDS.get(args.tool, ()):
+    requirements = TOOL_COMMANDS.get(args.tool, ())
+    if args.comparison_backend == "tomtom":
+        requirements += (
+            CommandRequirement(
+                "Tomtom", "tomtom", "tomtom_command", "HORDEMOTIFS_TOMTOM_COMMAND"
+            ),
+        )
+    for requirement in requirements:
         command = resolve_command(
             requirement.default,
             explicit=getattr(args, requirement.cli_attr),
@@ -401,6 +448,8 @@ def main_cli(argv: list[str] | None = None) -> None:
         jobs=_resolve_jobs(args.jobs),
         seed=args.seed,
         mimosa_search_range=args.mimosa_search_range,
+        comparison_backend=args.comparison_backend,
+        tomtom_command=args.tomtom_command,
     )
     pipeline.run(
         args.foreground,

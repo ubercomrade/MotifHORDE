@@ -9,7 +9,18 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
-from mimosa import EncodedSequences, read_fasta
+from mimosa import (
+    BestPerSequence,
+    EncodedSequences,
+    MotifModel,
+    TopFractionHits,
+    build_pcm,
+    extract_site_matrix,
+    pcm_to_pfm,
+    read_fasta,
+    select_sites,
+    site_start_offset,
+)
 
 # narrowPeak/broadPeak keep signalValue in column 7; plain BED keeps its score in
 # column 5. Columns 1-4 hold the coordinates and the peak name.
@@ -229,6 +240,26 @@ def write_jstacs_background(input_fasta: str, output_fasta: str) -> None:
             handle.write("\n")
 
 
+def reconstruct_meme_counts(
+    model: MotifModel, sequences: EncodedSequences
+) -> tuple[np.ndarray, int]:
+    """Equivalent to reconstruct_pfm, retaining the observed site count.
+
+    All selection, extraction and matrix construction use public Mimosa APIs.
+    Return smoothed counts for the shared MEME writer, which normalizes them.
+    """
+    sites = select_sites(
+        model, sequences, TopFractionHits(0.10, BestPerSequence()), strands="best"
+    )
+    if not len(sites):
+        raise ValueError(f"No sites for MEME projection: {model.name}")
+    matrix = extract_site_matrix(
+        sequences, sites, model.motif_length, site_offset=site_start_offset(model)
+    )
+    pfm = pcm_to_pfm(build_pcm(matrix, model.motif_length), pseudocount=0.25)
+    return pfm * len(sites), len(sites)
+
+
 def write_meme(
     motifs: Sequence[np.ndarray],
     records: Sequence[tuple[str, int, int]],
@@ -256,6 +287,10 @@ def write_meme(
                 raise ValueError(f"PFM for {name} must have shape (4, length)")
             if not np.all(np.isfinite(matrix)):
                 raise ValueError(f"PFM for {name} contains non-finite values")
+            if nsites <= 0 or np.any(matrix < 0):
+                raise ValueError(
+                    f"PFM for {name} requires positive nsites and non-negative counts"
+                )
             if not np.allclose(matrix.sum(axis=0), nsites):
                 raise ValueError(
                     f"PFM for {name} column sums must all equal nsites={nsites}"
@@ -265,5 +300,5 @@ def write_meme(
                 f"letter-probability matrix: alength= 4 w= {int(length)} "
                 f"nsites= {int(nsites)} E= 0\n"
             )
-            np.savetxt(handle, matrix.T, fmt=" %.6f")
+            np.savetxt(handle, (matrix / nsites).T, fmt=" %.9f")
             handle.write("\n")

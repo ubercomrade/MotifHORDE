@@ -14,6 +14,7 @@ from mimosa import (
     scan,
     write_model,
 )
+from motifhorde.io import reconstruct_meme_counts
 
 
 def test_fasta_names_and_order_are_preserved(tmp_path):
@@ -120,3 +121,9 @@ def test_all_discovery_readers_return_mimosa_models(tmp_path):
         # SITEGA-DISABLED: add "SiteGA" back to this set when SiteGA is restored
         assert type(model).__name__ in {"PWM", "BaMM", "Dimont", "Slim"}
         assert model.motif_length == expected_lengths[model_format]
+        counts, nsites = reconstruct_meme_counts(
+            model, EncodedSequences.from_strings(["ACGTACGT", "TGCAACGT"])
+        )
+        assert nsites > 0
+        assert counts.shape == (4, model.motif_length)
+        np.testing.assert_allclose(counts.sum(axis=0), nsites, atol=1e-6)

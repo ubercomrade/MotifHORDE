@@ -1,7 +1,7 @@
 # MotifHORDE
 
 MotifHORDE orchestrates de novo motif discovery, odd/even bootstrap
-validation, Mimosa profile comparison, and portable result export.
+validation, motif comparison with Mimosa or optional Tomtom, and portable result export.
 
 ## Requirements
 
@@ -42,7 +42,7 @@ motifhorde peaks.fa background.fa promoters.fa output/ \
 `--seed` is accepted but currently has no effect with any enabled tool (only
 SiteGA used it).
 
-Motifs are compared with Mimosa's profile comparison (weighted Jaccard over
+By default, motifs are compared with Mimosa's profile comparison (weighted Jaccard over
 `-log10(ERR)` profiles, `min_logerr=4`); there is no metric option. All
 comparisons run on a fixed set of 10,000 random sequences of length 100
 (`motifhorde.comparison.comparison_sequences()`), not on the input FASTA files. Use
@@ -51,6 +51,55 @@ bundle passed to `--mimosa-null-distribution`. The bundle must be built with
 the same `search_range` as `--mimosa-search-range` (default 10, Mimosa's own
 default is 5), `min_logerr=4`, the default `HybridEmpiricalLogTail`
 normalization and `sequences=comparison_sequences()`.
+
+### Optional Tomtom comparison
+
+Use external [Tomtom from MEME Suite](https://meme-suite.org/meme/doc/tomtom.html)
+instead of profile comparison at every selection stage:
+
+```bash
+motifhorde peaks.fa background.fa promoters.fa output/ \
+  --tool streme --comparison-backend tomtom --comparison-threshold 0.05
+```
+
+Tomtom comes with the Bioconda `meme` package already listed in
+`environment.yml`. The default command is `tomtom`; override it with
+`--tomtom-command` or `HORDEMOTIFS_TOMTOM_COMMAND`. It is required only when
+this backend is selected and its version is checked before discovery.
+
+Tomtom compares PFM projections, reconstructed through Mimosa on the same
+fixed random sequence set used for profile comparison. Each model contributes
+the best site per sequence, restricted to the top 10% of sequences, with the
+best strand and Mimosa's PFM pseudocount of 0.25 per nucleotide. The MEME input
+contains normalized probabilities and the actual number of selected sites.
+BaMM, Dimont and Slim projections lose dependencies between positions; this
+mode therefore measures a different kind of similarity from Mimosa profiles.
+The final combined MEME export continues to use promoters, independently of
+the comparison backend.
+
+The initial Tomtom contract fixes `-dist ed`, `-motif-pseudo 0.1`, both strands,
+complete scores, and minimum overlap 1. There is no metric switch. The
+comparison criterion defaults to `p-value`, meaning **BH-adjusted raw Tomtom
+p-value**, with a default threshold of 0.05. This threshold is a starting
+setting, not a biological calibration. Tomtom's own q-values are diagnostic
+and do not drive selection. `score`, `--mimosa-null-distribution`, and
+`--mimosa-search-range` are rejected with this backend.
+
+Directed comparisons use complete batches. The target set affects Tomtom's
+null model, so splitting it into smaller independent runs changes the method.
+BH adjustment uses `mimosa.adjusted_pvalues` with these fixed families:
+
+| Stage | Query and targets | BH family per query |
+| --- | --- | --- |
+| Bootstrap and final redundancy removal | Items in descending validation quality against the complete same set | All earlier items, before greedy decisions; self-pairs excluded |
+| Odd/even matching | Selected odd motifs against all selected even motifs for one parameter combination | All even targets |
+| Full-data assignment | Every full-data model against unique records from the selected odd/even pairs for one parameter combination | All these targets, before assigning any models |
+
+Greedy redundancy removal still checks similarity only against already kept
+items, using adjustments computed over the fixed family. Assignment retains
+the existing mean-of-two-comparisons ranking and stable tie order; that mean
+is a ranking heuristic, not a combined p-value or a global FDR guarantee.
+Malformed or incomplete Tomtom output is an error, not an empty match set.
 
 <!-- SITEGA-DISABLED: SiteGA CLI usage
 SiteGA uses `--lpd` for the maximum LPD distance (`1..6`) and `--features` for
@@ -112,6 +161,7 @@ Executable resolution is CLI option, environment variable, then `PATH`:
 | STREME | `--streme-command` | `HORDEMOTIFS_STREME_COMMAND` |
 | BaMM | `--bamm-command` | `HORDEMOTIFS_BAMM_COMMAND` |
 | SlimDimont (`dimont` and `slim`) | `--slimdimont-command` | `HORDEMOTIFS_SLIMDIMONT_COMMAND` |
+| Tomtom (optional comparison) | `--tomtom-command` | `HORDEMOTIFS_TOMTOM_COMMAND` |
 
 The default commands are `streme`, `meme`, `BaMMmotif`, and `slimdimont`.
 
@@ -128,14 +178,26 @@ motifs/
   models/rank_001_<name>
   models/all_motifs_in_pfm_form.meme
   statistics.json
+  comparisons.jsonl  # Tomtom only
 ```
 
 Every model is a Mimosa portable directory bundle. `statistics.json` contains
-`schema_version`, `tool`, and an ordered `motifs` list. Bootstrap entries have
+`schema_version`, `tool`, an ordered `motifs` list, and a `comparison` object
+with backend, criterion, threshold and comparison-sequence fingerprint.
+Tomtom adds its version, command, options, projection and BH-family contract.
+Bootstrap entries have
 `id`, `model`, `name`, `split`, `params`, and `metrics`; final entries have
 `rank`, `model`, `name`, `params`, and `metrics`. The combined
 `all_motifs_in_pfm_form.meme` export reports the real per-motif site count
 (`nsites`) reconstructed from the promoters instead of a placeholder.
+
+For Tomtom, `motifs/comparisons.jsonl` records one versioned JSON object per
+batch, including ordered query/target identities, target indices in each BH
+family and every raw p/E/q-value, adjusted p-value, offset, overlap and
+orientation. Results use query-major then target-major order; positional
+indices distinguish duplicate names. Pairs outside a BH family have a null
+adjusted p-value. Existing reports are protected from overwrite with the
+other result files. The report can grow quadratically with batch size.
 
 Existing result bundles are never overwritten. Regenerate old pickle/joblib
 outputs from discovery inputs or interoperable MEME data.
@@ -171,7 +233,10 @@ pfm = reconstruct_pfm(model, sequences, TopFractionHits(0.10, BestPerSequence())
 
 MotifHORDE-specific helpers are limited to external discovery adapters,
 evaluation, orchestration, discovery FASTA variants, and combined MEME PFM
-export. There is no `GenericModel`, pickle loader, or Tomtom comparator.
+export. There is no `GenericModel` or pickle loader. Select Tomtom in the
+pipeline with `DeNovoPipeline(..., comparison_backend="tomtom",
+tomtom_command="/path/to/tomtom")`; omit `comparison_criterion` to select the
+backend's default. Mimosa remains responsible for models and evaluation.
 
 See [MIGRATION.md](MIGRATION.md) for removed Python APIs and changes to
 comparison, output, and null-bundle contracts.
@@ -187,3 +252,12 @@ uv run ruff format --check .
 uv build
 git diff --check
 ```
+
+Real Tomtom checks are opt-in:
+
+```bash
+MOTIFHORDE_RUN_TOMTOM=1 uv run pytest tests/test_tomtom.py
+```
+
+Set `HORDEMOTIFS_TOMTOM_COMMAND` when it is not on `PATH`. Fake-process and
+selection regression tests run in the normal suite.

@@ -294,3 +294,43 @@ def test_main_cli_help_exits_zero(capsys):
 
     assert exc.value.code == 0
     assert "usage:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("backend", "criterion"), [("mimosa", "score"), ("tomtom", "p-value")]
+)
+def test_comparison_backend_defaults(backend, criterion):
+    args = _parse(["--comparison-backend", backend])
+    validate_args(create_arg_parser(), args)
+    assert args.comparison_criterion == criterion
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--comparison-backend", "tomtom", "--comparison-criterion", "score"],
+        ["--comparison-backend", "tomtom", "--mimosa-null-distribution", "null"],
+        ["--comparison-backend", "tomtom", "--mimosa-search-range", "10"],
+        ["--tomtom-command", "tomtom"],
+        ["--comparison-backend", "tomtom", "--comparison-threshold", "1.1"],
+        ["--comparison-backend", "tomtom", "--comparison-threshold", "-0.1"],
+        ["--comparison-threshold", "nan"],
+        ["--mimosa-search-range", "-1"],
+    ],
+)
+def test_comparison_rejects_incompatible_options_early(argv):
+    _expect_system_exit(argv)
+
+
+def test_tomtom_dependency_is_only_required_for_selected_backend(
+    fake_tomtom, monkeypatch
+):
+    command, _ = fake_tomtom
+    monkeypatch.setenv("HORDEMOTIFS_STREME_COMMAND", str(command))
+    monkeypatch.setenv("HORDEMOTIFS_TOMTOM_COMMAND", "/nonexistent/tomtom")
+    check_dependencies(_parse([]))
+    with pytest.raises(RuntimeError, match="Tomtom dependency missing"):
+        check_dependencies(_parse(["--comparison-backend", "tomtom"]))
+    check_dependencies(
+        _parse(["--comparison-backend", "tomtom", "--tomtom-command", str(command)])
+    )

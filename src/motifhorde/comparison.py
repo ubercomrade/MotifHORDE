@@ -1,4 +1,4 @@
-"""Mimosa profile comparison and stable list-based selection helpers."""
+"""Mimosa profiles or external Tomtom, with stable selection helpers."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from mimosa import (
     MotifModel,
     NullDistribution,
     annotate_results,
+    adjusted_pvalues,
     compare_many,
     normalization_fingerprint,
 )
@@ -33,7 +34,7 @@ COMPARISON_SEQUENCE_SEED = 127
 
 @dataclass(frozen=True, slots=True)
 class MatchedPair:
-    """A Mimosa comparison result retaining the source records.
+    """A backend comparison result retaining the source records.
 
     query and target stay Any on purpose: MotifModel, EvaluatedMotif, and
     FinalMotif records are all accepted; comparison reads the model and a
@@ -47,30 +48,58 @@ class MatchedPair:
 
 @dataclass(frozen=True, slots=True)
 class ComparisonSettings:
-    """Validated Mimosa comparison parameters shared by all pipeline stages."""
+    """Validated comparison parameters shared by all pipeline stages."""
 
     criterion: str
     threshold: float
     null_distribution: NullDistribution | None = None
-    search_range: int = 10
+    search_range: int | None = None
     jobs: int = 1
     cache: Cache | None = None
+    backend: str = "mimosa"
+    tomtom_command: str | None = None
+    tomtom_report: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.backend not in {"mimosa", "tomtom"}:
+            raise ValueError("comparison backend must be 'mimosa' or 'tomtom'")
         if self.criterion not in {"score", "p-value"}:
             raise ValueError("comparison criterion must be 'score' or 'p-value'")
         if self.jobs < 1:
             raise ValueError("comparison jobs must be positive")
-        if self.search_range < 0:
+        if self.backend == "tomtom" and (
+            self.search_range is not None or self.cache is not None
+        ):
+            raise ValueError("Tomtom does not accept a Mimosa search range or cache")
+        if self.backend == "mimosa" and self.search_range is None:
+            object.__setattr__(self, "search_range", 10)
+        if self.search_range is not None and self.search_range < 0:
             raise ValueError("comparison search_range must be non-negative")
         if not isfinite(self.threshold):
             raise ValueError("comparison threshold must be finite")
-        if self.criterion == "p-value" and self.null_distribution is None:
+        if self.criterion == "p-value" and not 0 <= self.threshold <= 1:
+            raise ValueError("p-value threshold must lie in [0, 1]")
+        if self.backend == "tomtom":
+            if self.criterion != "p-value":
+                raise ValueError("Tomtom comparison requires criterion 'p-value'")
+            if self.null_distribution is not None:
+                raise ValueError("Tomtom does not accept a Mimosa null bundle")
+            if not self.tomtom_command:
+                raise ValueError("Tomtom requires a resolved command")
+        elif self.tomtom_command is not None or self.tomtom_report is not None:
+            raise ValueError("Tomtom command/report require the Tomtom backend")
+        if (
+            self.backend == "mimosa"
+            and self.criterion == "p-value"
+            and self.null_distribution is None
+        ):
             raise ValueError("p-value comparison requires a Mimosa null bundle")
 
     def compare(
         self, query: Any, targets: Iterable[Any], sequences: EncodedSequences
     ) -> list[MatchedPair]:
+        if self.backend == "tomtom":
+            return self.compare_batch([query], targets, sequences)[0]
         return compare_records(
             query,
             targets,
@@ -80,6 +109,61 @@ class ComparisonSettings:
             search_range=self.search_range,
             cache=self.cache,
         )
+
+    def compare_batch(
+        self,
+        queries: Iterable[Any],
+        targets: Iterable[Any],
+        sequences: EncodedSequences,
+        *,
+        families: list[list[int]] | None = None,
+    ) -> list[list[MatchedPair]]:
+        """Complete directed batches; Tomtom BH families are fixed before selection.
+
+        families contains target indices per query. Excluded pairs retain raw
+        statistics but have no adjusted p-value and must not be used for selection.
+        """
+        queries, targets = list(queries), list(targets)
+        if self.backend == "mimosa":
+            if families is not None:
+                raise ValueError("explicit BH families are only supported for Tomtom")
+            return [self.compare(query, targets, sequences) for query in queries]
+        from .tomtom import append_report, compare_models
+
+        if families is None:
+            families = [list(range(len(targets))) for _ in queries]
+        if len(families) != len(queries) or any(
+            len(indices) != len(set(indices))
+            or any(i < 0 or i >= len(targets) for i in indices)
+            for indices in families
+        ):
+            raise ValueError("invalid Tomtom BH families")
+        rows = compare_models(
+            [_model(query) for query in queries],
+            [_model(target) for target in targets],
+            sequences,
+            self.tomtom_command,
+        )
+        output = []
+        for query, row, indices in zip(queries, rows, families, strict=True):
+            adjusted = adjusted_pvalues([row[index].p_value for index in indices])
+            for index, value in zip(indices, adjusted, strict=True):
+                row[index] = replace(row[index], adj_p_value=float(value))
+            output.append(
+                [
+                    MatchedPair(query, target, result)
+                    for target, result in zip(targets, row, strict=True)
+                ]
+            )
+        if self.tomtom_report is not None:
+            append_report(
+                self.tomtom_report,
+                [_identity(query, _model(query)) for query in queries],
+                [_identity(target, _model(target)) for target in targets],
+                rows,
+                families,
+            )
+        return output
 
 
 @functools.cache
@@ -219,7 +303,7 @@ def comparison_value(pair: MatchedPair, criterion: str) -> float:
         value = getattr(pair.result, "adj_p_value", None)
         if value is None:
             raise ValueError(
-                "Mimosa p-value comparison requires a compatible null distribution bundle"
+                "p-value comparison requires an adjusted p-value for this pair"
             )
         return float(value)
     raise ValueError(f"unsupported comparison criterion: {criterion}")

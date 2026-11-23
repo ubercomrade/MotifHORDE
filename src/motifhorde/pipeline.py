@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -14,16 +15,14 @@ from typing import Any, TypeVar
 
 import numpy as np
 from mimosa import (
-    BestPerSequence,
     EncodedSequences,
     MotifModel,
     NullDistribution,
-    TopFractionHits,
     read_fasta,
-    reconstruct_pfm,
     write_model,
 )
 from mimosa.cache import Cache
+from mimosa.io import sequence_fingerprint
 
 from .comparison import (
     ComparisonSettings,
@@ -45,7 +44,8 @@ from .evaluation import (
     PerformanceEvaluator,
     VALIDATION_METRICS,
 )
-from .io import write_meme
+from .io import reconstruct_meme_counts, write_meme
+from .tomtom import TOMTOM_OPTIONS, tomtom_command as resolve_tomtom, tomtom_version
 
 T = TypeVar("T")
 
@@ -77,19 +77,32 @@ class DeNovoPipeline:
         self,
         discovery_tool: MotifDiscoveryTool,
         evaluator: PerformanceEvaluator,
-        comparison_criterion: str = "score",
+        comparison_criterion: str | None = None,
         comparison_threshold: float | None = None,
         null_distribution: NullDistribution | str | os.PathLike | None = None,
         fpr_threshold: float = 0.001,
         number_of_motifs: int = 5,
         jobs: int = 1,
         seed: int | None = None,
-        mimosa_search_range: int = 10,
+        mimosa_search_range: int | None = None,
+        comparison_backend: str = "mimosa",
+        tomtom_command: str | None = None,
     ) -> None:
         if number_of_motifs < 1:
             raise ValueError("number_of_motifs must be positive")
         if not np.isfinite(fpr_threshold) or not 0 <= fpr_threshold <= 1:
             raise ValueError("fpr_threshold must be finite and lie in [0, 1]")
+        if comparison_backend == "tomtom" and (
+            null_distribution is not None or mimosa_search_range is not None
+        ):
+            raise ValueError(
+                "Tomtom does not accept Mimosa null distribution or search range"
+            )
+        if comparison_criterion is None:
+            comparison_criterion = (
+                "p-value" if comparison_backend == "tomtom" else "score"
+            )
+        mimosa_search_range = 10 if mimosa_search_range is None else mimosa_search_range
         null = (
             load_null_distribution(null_distribution)
             if isinstance(null_distribution, (str, os.PathLike))
@@ -103,8 +116,16 @@ class DeNovoPipeline:
                 else float(comparison_threshold)
             ),
             null_distribution=null,
-            search_range=mimosa_search_range,
+            search_range=mimosa_search_range
+            if comparison_backend == "mimosa"
+            else None,
             jobs=jobs,
+            backend=comparison_backend,
+            tomtom_command=(
+                resolve_tomtom(tomtom_command)
+                if comparison_backend == "tomtom"
+                else tomtom_command
+            ),
         )
         if null is not None:
             validate_null_distribution(null, search_range=mimosa_search_range)
@@ -113,6 +134,7 @@ class DeNovoPipeline:
         self.fpr_threshold = fpr_threshold
         self.number_of_motifs = number_of_motifs
         self.seed = seed
+        self.comparison_metadata: dict[str, Any] = {}
 
     def run(
         self,
@@ -125,6 +147,39 @@ class DeNovoPipeline:
     ) -> None:
         if metric not in VALIDATION_METRICS:
             raise ValueError(f"unsupported validation metric: {metric}")
+        self.comparison_metadata = {
+            "backend": self.comparison.backend,
+            "criterion": self.comparison.criterion,
+            "threshold": self.comparison.threshold,
+            "sequence_fingerprint": sequence_fingerprint(comparison_sequences()),
+        }
+        if self.comparison.backend == "tomtom":
+            self.comparison_metadata.update(
+                {
+                    "contract_version": 1,
+                    "command": self.comparison.tomtom_command,
+                    "version": tomtom_version(self.comparison.tomtom_command),
+                    "options": list(TOMTOM_OPTIONS),
+                    "projection": "top-10%-best-per-sequence;strands=best;pseudocount=0.25",
+                    "report": "comparisons.jsonl (relative to motifs directory)",
+                    "correction": "BH via mimosa.adjusted_pvalues; Tomtom q-value is diagnostic",
+                    "families": {
+                        "nonredundant": "per query over all higher-ranked items before greedy selection",
+                        "bootstrap": "per odd query over all selected even targets per parameter group",
+                        "final_assignment": "per full-data query over all unique matched odd/even targets per parameter group",
+                    },
+                }
+            )
+        else:
+            self.comparison_metadata.update(
+                {
+                    "metric": "jaccard",
+                    "min_logerr": 4.0,
+                    "search_range": self.comparison.search_range,
+                    "normalization": "HybridEmpiricalLogTail",
+                    "correction": "Mimosa per-query BH when a null bundle is supplied",
+                }
+            )
         paths = self._prepare_output_dirs(output_dir)
         peaks, peak_names = self._read_sequences(foreground_path)
         background, background_names = self._read_sequences(background_path)
@@ -147,10 +202,21 @@ class DeNovoPipeline:
             background_names,
         )
         self._save_bootstrap(records, paths["bootstrap"])
-        with tempfile.TemporaryDirectory(
-            prefix="profile_cache_", dir=paths["root"]
-        ) as cache_dir:
-            comparison = replace(self.comparison, cache=Cache(cache_dir))
+        cache_context = (
+            tempfile.TemporaryDirectory(prefix="profile_cache_", dir=paths["root"])
+            if self.comparison.backend == "mimosa"
+            else nullcontext(None)
+        )
+        with cache_context as cache_dir:
+            comparison = replace(
+                self.comparison,
+                cache=Cache(cache_dir) if cache_dir is not None else None,
+                tomtom_report=(
+                    paths["motifs"] / "comparisons.jsonl"
+                    if self.comparison.backend == "tomtom"
+                    else None
+                ),
+            )
             match_groups = self._compare_bootstrap_motifs(
                 records, discovery_params, profile_sequences, metric, comparison
             )
@@ -181,6 +247,7 @@ class DeNovoPipeline:
         conflicts = [
             result["bootstrap"] / "statistics.json",
             result["motifs"] / "statistics.json",
+            result["motifs"] / "comparisons.jsonl",
             result["motifs"] / "models" / "all_motifs_in_pfm_form.meme",
         ]
         for model_dir in (result["bootstrap"] / "models", result["motifs"] / "models"):
@@ -225,7 +292,10 @@ class DeNovoPipeline:
         for target, record in zip(paths, records, strict=True):
             write_model(target, record.model)
         _write_statistics(
-            result_dir / "statistics.json", self.discovery_tool.name, entries
+            result_dir / "statistics.json",
+            self.discovery_tool.name,
+            entries,
+            self.comparison_metadata,
         )
 
     def _compare_bootstrap_motifs(
@@ -261,8 +331,8 @@ class DeNovoPipeline:
                 continue
             odd, even = splits
             pairs: list[MatchedPair] = []
-            for query in odd:
-                pairs.extend(comparison.compare(query, even, sequences))
+            for row in comparison.compare_batch(odd, even, sequences):
+                pairs.extend(row)
             pairs = deduplicate_pairs(
                 sort_pairs(
                     filter_similar(
@@ -309,13 +379,27 @@ class DeNovoPipeline:
                 key=lambda pair: _average_metric(pair, metric),
                 reverse=True,
             )
+            tomtom_rows = None
+            target_indices = {}
+            if comparison.backend == "tomtom":
+                targets = []
+                for pair in pairs:
+                    for record in (pair.query, pair.target):
+                        if id(record) not in target_indices:
+                            target_indices[id(record)] = len(targets)
+                            targets.append(record)
+                tomtom_rows = comparison.compare_batch(full_motifs, targets, sequences)
             for pair in pairs:
                 candidates = []
                 for index, model in enumerate(full_motifs):
                     if index in assigned:
                         continue
-                    odd = comparison.compare(model, [pair.query], sequences)[0]
-                    even = comparison.compare(model, [pair.target], sequences)[0]
+                    if tomtom_rows is None:
+                        odd = comparison.compare(model, [pair.query], sequences)[0]
+                        even = comparison.compare(model, [pair.target], sequences)[0]
+                    else:
+                        odd = tomtom_rows[index][target_indices[id(pair.query)]]
+                        even = tomtom_rows[index][target_indices[id(pair.target)]]
                     if is_similar(odd, criterion, threshold) and is_similar(
                         even, criterion, threshold
                     ):
@@ -367,12 +451,14 @@ class DeNovoPipeline:
         for path in [*paths, meme_path, stats_path]:
             _check_new_path(path)
 
-        pfms = [_ensure_pfm(record.model, promoters) for record in ordered]
+        projections = [
+            reconstruct_meme_counts(record.model, promoters) for record in ordered
+        ]
         write_meme(
-            pfms,
+            [counts for counts, _ in projections],
             [
-                (record.name, record.model.motif_length, _pfm_nsites(pfm))
-                for record, pfm in zip(ordered, pfms, strict=True)
+                (record.name, record.model.motif_length, nsites)
+                for record, (_, nsites) in zip(ordered, projections, strict=True)
             ],
             meme_path,
         )
@@ -390,7 +476,9 @@ class DeNovoPipeline:
                     "metrics": dict(record.metrics),
                 }
             )
-        _write_statistics(stats_path, self.discovery_tool.name, entries)
+        _write_statistics(
+            stats_path, self.discovery_tool.name, entries, self.comparison_metadata
+        )
 
 
 def _temporary_discovery_dir(output_dir: str, tool: str) -> tempfile.TemporaryDirectory:
@@ -404,30 +492,23 @@ def _check_new_path(path: Path) -> None:
         raise FileExistsError(f"Refusing to overwrite existing output: {path}")
 
 
-def _write_statistics(path: Path, tool: str, motifs: list[dict[str, Any]]) -> None:
+def _write_statistics(
+    path: Path, tool: str, motifs: list[dict[str, Any]], comparison: dict[str, Any]
+) -> None:
     path.write_text(
         json.dumps(
-            {"schema_version": 1, "tool": tool, "motifs": motifs},
+            {
+                "schema_version": 1,
+                "tool": tool,
+                "motifs": motifs,
+                "comparison": comparison,
+            },
             indent=2,
             ensure_ascii=False,
         )
         + "\n",
         encoding="utf-8",
     )
-
-
-def _ensure_pfm(model: MotifModel, sequences: EncodedSequences) -> np.ndarray:
-    return reconstruct_pfm(
-        model,
-        sequences,
-        TopFractionHits(0.10, BestPerSequence()),
-        strands="best",
-    )
-
-
-def _pfm_nsites(pfm: np.ndarray) -> int:
-    """Site count of a PFM rebuilt with at most one hit per sequence."""
-    return int(round(float(pfm.sum(axis=0).max())))
 
 
 def _safe_name(name: str) -> str:
@@ -463,8 +544,24 @@ def _select_nonredundant(
     settings: ComparisonSettings,
 ) -> list[T]:
     """Greedily keep best-scoring items dissimilar to every kept item."""
+    ordered = sorted(items, key=lambda entry: entry[1], reverse=True)
+    if settings.backend == "tomtom":
+        rows = settings.compare_batch(
+            [item[0] for item in ordered],
+            [item[0] for item in ordered],
+            sequences,
+            families=[list(range(index)) for index in range(len(ordered))],
+        )
+        kept: list[int] = []
+        for index, row in enumerate(rows):
+            if not any(
+                is_similar(row[target], settings.criterion, settings.threshold)
+                for target in kept
+            ):
+                kept.append(index)
+        return [ordered[index][2] for index in kept]
     selected: list[tuple[MotifModel, float, T]] = []
-    for item in sorted(items, key=lambda entry: entry[1], reverse=True):
+    for item in ordered:
         if selected and filter_similar(
             settings.compare(item[0], [kept[0] for kept in selected], sequences),
             settings.criterion,
