@@ -11,21 +11,20 @@ from typing import Any, Iterable
 import numpy as np
 from mimosa import (
     EncodedSequences,
-    HybridEmpiricalLogTail,
+    EmpiricalLogTail,
+    AnnotatedResult,
+    direct_mc,
     MotifModel,
-    NullDistribution,
-    annotate_results,
     adjusted_pvalues,
     compare_many,
-    normalization_fingerprint,
 )
 from mimosa.cache import Cache
-from mimosa.io import read_null_bundle, sequence_fingerprint
 
 PROFILE_METRIC = "jaccard"
 PROFILE_ALIGNMENT_VERSION = "circular-jaccard-v1"
 DEFAULT_SCORE_COMPARISON_THRESHOLD = 0.9
 DEFAULT_PVALUE_COMPARISON_THRESHOLD = 0.05
+DEFAULT_MC_REPLICATES = 500
 PROFILE_MIN_LOGERR = 4.0
 COMPARISON_SEQUENCE_COUNT = 10_000
 COMPARISON_SEQUENCE_LENGTH = 100
@@ -52,7 +51,8 @@ class ComparisonSettings:
 
     criterion: str
     threshold: float
-    null_distribution: NullDistribution | None = None
+    mc_replicates: int = DEFAULT_MC_REPLICATES
+    mc_seed: int = 127
     search_range: int | None = None
     jobs: int = 1
     cache: Cache | None = None
@@ -82,18 +82,22 @@ class ComparisonSettings:
         if self.backend == "tomtom":
             if self.criterion != "p-value":
                 raise ValueError("Tomtom comparison requires criterion 'p-value'")
-            if self.null_distribution is not None:
-                raise ValueError("Tomtom does not accept a Mimosa null bundle")
             if not self.tomtom_command:
                 raise ValueError("Tomtom requires a resolved command")
         elif self.tomtom_command is not None or self.tomtom_report is not None:
             raise ValueError("Tomtom command/report require the Tomtom backend")
         if (
-            self.backend == "mimosa"
-            and self.criterion == "p-value"
-            and self.null_distribution is None
+            isinstance(self.mc_replicates, bool)
+            or not isinstance(self.mc_replicates, int)
+            or self.mc_replicates < 1
         ):
-            raise ValueError("p-value comparison requires a Mimosa null bundle")
+            raise ValueError("MC replicates must be a positive integer")
+        if (
+            isinstance(self.mc_seed, bool)
+            or not isinstance(self.mc_seed, int)
+            or self.mc_seed < 0
+        ):
+            raise ValueError("MC seed must be a non-negative integer")
 
     def compare(
         self, query: Any, targets: Iterable[Any], sequences: EncodedSequences
@@ -105,7 +109,8 @@ class ComparisonSettings:
             targets,
             sequences,
             jobs=self.jobs,
-            null_distribution=self.null_distribution,
+            mc_replicates=self.mc_replicates if self.criterion == "p-value" else None,
+            mc_seed=self.mc_seed,
             search_range=self.search_range,
             cache=self.cache,
         )
@@ -171,9 +176,7 @@ def comparison_sequences() -> EncodedSequences:
     """Return the fixed random sequences that all motif comparisons run on.
 
     The set is built once per process, is deterministic, and is independent of
-    the input data, so one null
-    bundle built on it (``mimosa.build_null(..., sequences=comparison_sequences())``)
-    fits every run.
+    the input data.
     """
     rng = np.random.default_rng(COMPARISON_SEQUENCE_SEED)
     codes = rng.integers(
@@ -183,52 +186,6 @@ def comparison_sequences() -> EncodedSequences:
         dtype=np.uint8,
     )
     return EncodedSequences.from_rows(codes)
-
-
-def load_null_distribution(path: str | Path) -> NullDistribution:
-    bundle = Path(path)
-    if not bundle.is_dir():
-        raise ValueError(f"Mimosa null distribution must be a directory bundle: {path}")
-    return NullDistribution(**read_null_bundle(bundle))
-
-
-def validate_null_distribution(
-    distribution: NullDistribution,
-    *,
-    search_range: int,
-) -> None:
-    """Check that a null bundle matches this module's public Mimosa call."""
-    if not isinstance(distribution, NullDistribution):
-        raise TypeError("null distribution must be a Mimosa NullDistribution")
-    contract = distribution.contract
-    expected_normalization = normalization_fingerprint(HybridEmpiricalLogTail())
-    expected = {
-        "metric": PROFILE_METRIC,
-        "search_range": search_range,
-        "alignment_version": PROFILE_ALIGNMENT_VERSION,
-        "min_logerr": PROFILE_MIN_LOGERR,
-        "normalization_version": expected_normalization,
-        "background_fingerprint": "none",
-        "sequence_fingerprint": sequence_fingerprint(comparison_sequences()),
-    }
-    actual = {
-        "metric": distribution.metric,
-        "search_range": contract["search_range"],
-        "alignment_version": contract["alignment_version"],
-        "min_logerr": float(contract["min_logerr"]),
-        "normalization_version": contract["normalization_version"],
-        "background_fingerprint": distribution.background_fingerprint,
-        "sequence_fingerprint": distribution.sequence_fingerprint,
-    }
-    mismatches = [
-        f"{key}: expected {expected[key]!r}, got {actual[key]!r}"
-        for key in expected
-        if actual[key] != expected[key]
-    ]
-    if mismatches:
-        raise ValueError(
-            "incompatible Mimosa null distribution: " + "; ".join(mismatches)
-        )
 
 
 def _model(record: Any) -> MotifModel:
@@ -252,14 +209,14 @@ def compare_records(
     sequences: EncodedSequences,
     *,
     jobs: int,
-    null_distribution: NullDistribution | None = None,
+    mc_replicates: int | None = None,
+    mc_seed: int = 127,
     search_range: int = 10,
     cache: Cache | None = None,
 ) -> list[MatchedPair]:
     """Compare one query against targets in stable target order.
 
-    The null distribution is used as given: callers passing a foreign
-    bundle must validate it with validate_null_distribution themselves.
+    Monte Carlo p-values are adjusted across the supplied targets.
     """
     if jobs < 1:
         raise ValueError("comparison jobs must be positive")
@@ -273,23 +230,48 @@ def compare_records(
         for record in target_records
         for target_model in [_model(record)]
     ]
+    if not target_records:
+        return []
     results = compare_many(
         query_for_mimosa,
         target_models,
         sequences,
         search_range=search_range,
         min_logerr=PROFILE_MIN_LOGERR,
-        normalization=HybridEmpiricalLogTail(),
+        normalization=EmpiricalLogTail(),
         cache=cache,
-        total_threads=jobs,
-        inner_threads=1,
     )
-    if null_distribution is not None:
-        results = annotate_results(
-            results,
-            null_distribution,
-            effective_number_of_targets=len(target_records),
+    if mc_replicates is not None:
+        observed, counts, pvalues = direct_mc(
+            query_for_mimosa,
+            target_models,
+            sequences,
+            k=mc_replicates,
+            seed=mc_seed,
+            group="full",
+            min_logerr=PROFILE_MIN_LOGERR,
+            search_range=search_range,
         )
+        if not np.allclose(
+            [result.score for result in results], observed[0], atol=1e-6
+        ):
+            raise ValueError("Mimosa Monte Carlo scores disagree with compare_many")
+        adjusted = adjusted_pvalues(pvalues[0])
+        results = [
+            AnnotatedResult(
+                result,
+                p_value=float(p),
+                adj_p_value=float(adj),
+                mc_replicates=mc_replicates,
+                mc_exceedances=int(count),
+                mc_seed=mc_seed,
+                mc_group="full",
+                mc_algorithm="sparse",
+            )
+            for result, p, adj, count in zip(
+                results, pvalues[0], adjusted, counts[0], strict=True
+            )
+        ]
     return [
         MatchedPair(query, target, result)
         for target, result in zip(target_records, results, strict=True)

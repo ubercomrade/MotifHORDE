@@ -25,6 +25,7 @@ def test_cli_keeps_four_positionals():
     help_text = parser.format_help()
     assert "--tomtom-metric" not in help_text
     assert "--pfm-mode" not in help_text
+    assert "direct Monte Carlo replicates (default: 500)" in help_text
 
 
 # SITEGA-DISABLED: SiteGA CLI parameters test
@@ -120,8 +121,8 @@ def test_validate_args_rejects_non_positive_jobs(jobs):
     _expect_system_exit(["--jobs", jobs])
 
 
-def test_validate_args_rejects_pvalue_without_null_distribution():
-    _expect_system_exit(["--comparison-criterion", "p-value"])
+def test_validate_args_rejects_removed_null_distribution():
+    _expect_system_exit(["--mimosa-null-distribution", "old"])
 
 
 # SITEGA-DISABLED: SiteGA --lpd validation test

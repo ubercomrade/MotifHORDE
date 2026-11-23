@@ -6,8 +6,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from mimosa import PWM, EncodedSequences, build_null, read_model
-from mimosa.io import write_null_bundle
+from mimosa import PWM, EncodedSequences, read_model
 
 from motifhorde.comparison import ComparisonSettings, MatchedPair, comparison_sequences
 from motifhorde.discovery import MotifDiscoveryTool
@@ -80,20 +79,36 @@ def test_pipeline_fills_default_comparison_threshold():
     assert pipeline.comparison.threshold == pytest.approx(0.9)
 
 
-def test_pipeline_validates_null_bundle_for_any_criterion(pwm_model, sequences):
-    other = replace(pwm_model, name="Other")
-    foreign = build_null(
-        [pwm_model, other], sequences=sequences, n_samples=8, seed=13, search_range=10
+def test_pipeline_defaults_to_500_mc_replicates():
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(None),
+        PerformanceEvaluator("peaks"),
+        comparison_criterion="p-value",
+    )
+    assert pipeline.comparison.mc_replicates == 500
+    assert ComparisonSettings(criterion="p-value", threshold=0.05).mc_replicates == 500
+    assert (
+        DeNovoPipeline(
+            FakeDiscovery(None),
+            PerformanceEvaluator("peaks"),
+            comparison_criterion="p-value",
+            mimosa_mc_replicates=1000,
+        ).comparison.mc_replicates
+        == 1000
     )
 
-    for criterion in ("score", "p-value"):
-        with pytest.raises(ValueError, match="incompatible"):
-            DeNovoPipeline(
-                FakeDiscovery(pwm_model),
-                PerformanceEvaluator("peaks"),
-                comparison_criterion=criterion,
-                null_distribution=foreign,
-            )
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"mimosa_mc_replicates": 0},
+        {"mimosa_mc_seed": -1},
+        {"comparison_criterion": "score", "mimosa_mc_seed": 1},
+    ],
+)
+def test_pipeline_rejects_invalid_mc_options(kwargs):
+    with pytest.raises(ValueError):
+        DeNovoPipeline(FakeDiscovery(None), PerformanceEvaluator("peaks"), **kwargs)
 
 
 def test_pipeline_writes_versioned_bundles_and_refuses_overwrite(tmp_path, pwm_model):
@@ -181,7 +196,10 @@ def test_pipeline_seed_and_order_are_independent_of_jobs(tmp_path, pwm_model):
         assert first == second
 
 
-def test_pipeline_accepts_mimosa_pvalue_bundle(tmp_path, pwm_model):
+def test_pipeline_accepts_mimosa_pvalue_bundle(
+    tmp_path, pwm_model, sequences, monkeypatch
+):
+    monkeypatch.setattr("motifhorde.pipeline.comparison_sequences", lambda: sequences)
     foreground = tmp_path / "foreground.fa"
     background = tmp_path / "background.fa"
     promoters = tmp_path / "promoters.fa"
@@ -189,25 +207,12 @@ def test_pipeline_accepts_mimosa_pvalue_bundle(tmp_path, pwm_model):
     for path in (foreground, background, promoters):
         path.write_text(fasta)
 
-    other = replace(pwm_model, name="Other")
-    null_path = tmp_path / "null"
-    write_null_bundle(
-        null_path,
-        build_null(
-            [pwm_model, other],
-            sequences=comparison_sequences(),
-            n_samples=8,
-            seed=13,
-            search_range=10,
-        ),
-    )
-
     DeNovoPipeline(
         FakeDiscovery(pwm_model),
         PerformanceEvaluator("peaks"),
         comparison_criterion="p-value",
         comparison_threshold=1.0,
-        null_distribution=os.fspath(null_path),
+        mimosa_mc_replicates=2,
         number_of_motifs=1,
     ).run(
         os.fspath(foreground),
@@ -225,7 +230,7 @@ def test_pipeline_accepts_mimosa_pvalue_bundle(tmp_path, pwm_model):
     "kwargs",
     [
         {"comparison_criterion": "score"},
-        {"null_distribution": "missing"},
+        {"mimosa_mc_seed": 1},
         {"mimosa_search_range": 10},
         {"comparison_threshold": 1.1},
     ],

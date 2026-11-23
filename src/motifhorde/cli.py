@@ -159,7 +159,13 @@ def create_arg_parser() -> argparse.ArgumentParser:
         type=int,
         help="Mimosa alignment search range (default: 10)",
     )
-    comparison.add_argument("--mimosa-null-distribution")
+    comparison.add_argument("--mimosa-null-distribution", help=argparse.SUPPRESS)
+    comparison.add_argument(
+        "--mimosa-mc-replicates",
+        type=int,
+        help="direct Monte Carlo replicates (default: 500)",
+    )
+    comparison.add_argument("--mimosa-mc-seed", type=int)
     comparison.add_argument("--tomtom-command")
 
     other = parser.add_argument_group("other")
@@ -188,6 +194,18 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
     args.comparison_criterion = args.comparison_criterion or (
         "p-value" if args.comparison_backend == "tomtom" else "score"
     )
+    if args.mimosa_null_distribution is not None:
+        parser.error(
+            "--mimosa-null-distribution was removed; use --mimosa-mc-replicates and --mimosa-mc-seed"
+        )
+    if (args.mimosa_mc_replicates is not None or args.mimosa_mc_seed is not None) and (
+        args.comparison_backend != "mimosa" or args.comparison_criterion != "p-value"
+    ):
+        parser.error("Mimosa MC options require Mimosa p-value comparison")
+    if args.mimosa_mc_replicates is not None and args.mimosa_mc_replicates < 1:
+        parser.error("--mimosa-mc-replicates must be positive")
+    if args.mimosa_mc_seed is not None and args.mimosa_mc_seed < 0:
+        parser.error("--mimosa-mc-seed must be non-negative")
     if args.comparison_backend == "tomtom":
         if args.comparison_criterion != "p-value":
             parser.error("Tomtom requires --comparison-criterion p-value")
@@ -200,14 +218,6 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
             )
     elif args.tomtom_command is not None:
         parser.error("--tomtom-command requires --comparison-backend tomtom")
-    if (
-        args.comparison_backend == "mimosa"
-        and args.comparison_criterion == "p-value"
-        and not args.mimosa_null_distribution
-    ):
-        parser.error(
-            "--comparison-criterion p-value requires --mimosa-null-distribution"
-        )
     if args.mimosa_search_range is not None and args.mimosa_search_range < 0:
         parser.error("--mimosa-search-range must be non-negative")
     if args.comparison_threshold is not None:
@@ -442,7 +452,8 @@ def main_cli(argv: list[str] | None = None) -> None:
         evaluator=setup_evaluator(args),
         comparison_criterion=args.comparison_criterion,
         comparison_threshold=args.comparison_threshold,
-        null_distribution=args.mimosa_null_distribution,
+        mimosa_mc_replicates=args.mimosa_mc_replicates,
+        mimosa_mc_seed=args.mimosa_mc_seed,
         fpr_threshold=args.fpr,
         number_of_motifs=args.nmotifs,
         jobs=_resolve_jobs(args.jobs),

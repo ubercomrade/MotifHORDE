@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+from importlib.metadata import version
 import json
 import os
 import tempfile
@@ -17,7 +18,6 @@ import numpy as np
 from mimosa import (
     EncodedSequences,
     MotifModel,
-    NullDistribution,
     read_fasta,
     write_model,
 )
@@ -26,6 +26,7 @@ from mimosa.io import sequence_fingerprint
 
 from .comparison import (
     ComparisonSettings,
+    DEFAULT_MC_REPLICATES,
     MatchedPair,
     comparison_sequences,
     comparison_value,
@@ -33,9 +34,7 @@ from .comparison import (
     deduplicate_pairs,
     filter_similar,
     is_similar,
-    load_null_distribution,
     sort_pairs,
-    validate_null_distribution,
 )
 from .discovery import MotifDiscoveryTool
 from .evaluation import (
@@ -79,7 +78,8 @@ class DeNovoPipeline:
         evaluator: PerformanceEvaluator,
         comparison_criterion: str | None = None,
         comparison_threshold: float | None = None,
-        null_distribution: NullDistribution | str | os.PathLike | None = None,
+        mimosa_mc_replicates: int | None = None,
+        mimosa_mc_seed: int | None = None,
         fpr_threshold: float = 0.001,
         number_of_motifs: int = 5,
         jobs: int = 1,
@@ -93,21 +93,20 @@ class DeNovoPipeline:
         if not np.isfinite(fpr_threshold) or not 0 <= fpr_threshold <= 1:
             raise ValueError("fpr_threshold must be finite and lie in [0, 1]")
         if comparison_backend == "tomtom" and (
-            null_distribution is not None or mimosa_search_range is not None
+            mimosa_mc_replicates is not None
+            or mimosa_mc_seed is not None
+            or mimosa_search_range is not None
         ):
-            raise ValueError(
-                "Tomtom does not accept Mimosa null distribution or search range"
-            )
+            raise ValueError("Tomtom does not accept Mimosa MC options or search range")
         if comparison_criterion is None:
             comparison_criterion = (
                 "p-value" if comparison_backend == "tomtom" else "score"
             )
         mimosa_search_range = 10 if mimosa_search_range is None else mimosa_search_range
-        null = (
-            load_null_distribution(null_distribution)
-            if isinstance(null_distribution, (str, os.PathLike))
-            else null_distribution
-        )
+        if comparison_criterion != "p-value" and (
+            mimosa_mc_replicates is not None or mimosa_mc_seed is not None
+        ):
+            raise ValueError("Mimosa MC options require p-value comparison")
         self.comparison = ComparisonSettings(
             criterion=comparison_criterion,
             threshold=(
@@ -115,7 +114,10 @@ class DeNovoPipeline:
                 if comparison_threshold is None
                 else float(comparison_threshold)
             ),
-            null_distribution=null,
+            mc_replicates=DEFAULT_MC_REPLICATES
+            if mimosa_mc_replicates is None
+            else mimosa_mc_replicates,
+            mc_seed=127 if mimosa_mc_seed is None else mimosa_mc_seed,
             search_range=mimosa_search_range
             if comparison_backend == "mimosa"
             else None,
@@ -127,8 +129,6 @@ class DeNovoPipeline:
                 else tomtom_command
             ),
         )
-        if null is not None:
-            validate_null_distribution(null, search_range=mimosa_search_range)
         self.discovery_tool = discovery_tool
         self.evaluator = evaluator
         self.fpr_threshold = fpr_threshold
@@ -173,11 +173,32 @@ class DeNovoPipeline:
         else:
             self.comparison_metadata.update(
                 {
+                    "mimosa_version": version("mimosa-tool"),
                     "metric": "jaccard",
                     "min_logerr": 4.0,
                     "search_range": self.comparison.search_range,
-                    "normalization": "HybridEmpiricalLogTail",
-                    "correction": "Mimosa per-query BH when a null bundle is supplied",
+                    "normalization": "EmpiricalLogTail",
+                    "correction": "per-query BH",
+                    "families": {
+                        "nonredundant": "per query over already retained targets",
+                        "bootstrap": "per odd query over all selected even targets per parameter group",
+                        "final_assignment": "separate singleton families for odd and even targets",
+                    },
+                    "mc_replicates": self.comparison.mc_replicates
+                    if self.comparison.criterion == "p-value"
+                    else None,
+                    "mc_seed": self.comparison.mc_seed
+                    if self.comparison.criterion == "p-value"
+                    else None,
+                    "mc_method": "mimosa-direct-mc-v2"
+                    if self.comparison.criterion == "p-value"
+                    else None,
+                    "mc_randomized": "query"
+                    if self.comparison.criterion == "p-value"
+                    else None,
+                    "mc_group": "full"
+                    if self.comparison.criterion == "p-value"
+                    else None,
                 }
             )
         paths = self._prepare_output_dirs(output_dir)

@@ -1,3 +1,24 @@
+## Monte Carlo defaults and GPU
+
+The default Mimosa Monte Carlo replicate count is now 500 instead of 1000.
+This raises the smallest raw p-value from 1/1001 to 1/501 and may change BH
+selection. Set `--mimosa-mc-replicates 1000` (or `mimosa_mc_replicates=1000`)
+to retain the former setting. An installed compatible JAX GPU plugin enables
+accelerator execution; the locked default environment remains CPU-only. Use
+`uv sync --locked --extra cuda` for NVIDIA or `uv sync --locked --extra rocm`
+for AMD with compatible system ROCm 7. Supply the same extra to `uv run`;
+the two extras are mutually exclusive.
+
+## Mimosa 2.0.1
+
+Mimosa comparisons now use exact `EmpiricalLogTail` normalization. The removed
+`--mimosa-null-distribution` and Python `null_distribution` options are replaced
+by `--mimosa-mc-replicates` / `--mimosa-mc-seed` (Python: `mimosa_mc_replicates`
+/ `mimosa_mc_seed`). Direct Monte Carlo randomizes the query, so historical
+p-values require recomputation; reproduce them with the earlier MotifHORDE and
+Mimosa 2.0.0. Existing statistics remain readable. Comparison metadata adds MC
+parameters; model and MEME formats are unchanged.
+
 # Comparison and output compatibility
 
 ## Optional Tomtom backend
@@ -49,4 +70,4 @@ Existing bundles, statistics and comparison reports are not overwritten.
 Run with a new output directory when switching backends. Portable models
 still use `mimosa.write_model`; pickle/joblib results must be regenerated from
 discovery inputs or interoperable MEME data. Mimosa p-value comparison still
-requires a compatible null-distribution directory bundle.
+now uses direct Monte Carlo rather than a null-distribution directory bundle.

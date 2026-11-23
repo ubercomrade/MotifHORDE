@@ -6,7 +6,7 @@ validation, motif comparison with Mimosa or optional Tomtom, and portable result
 ## Requirements
 
 - Python `>=3.12,<3.14`;
-- `mimosa-tool>=2.0.0,<2.1`;
+- `mimosa-tool>=2.0.1,<2.1`;
 - external discovery programs on `PATH` or supplied explicitly.
 
 The conda-first environment installs every discovery program from Bioconda:
@@ -45,12 +45,40 @@ SiteGA used it).
 By default, motifs are compared with Mimosa's profile comparison (weighted Jaccard over
 `-log10(ERR)` profiles, `min_logerr=4`); there is no metric option. All
 comparisons run on a fixed set of 10,000 random sequences of length 100
-(`motifhorde.comparison.comparison_sequences()`), not on the input FASTA files. Use
-`--comparison-criterion p-value` with a Mimosa null-distribution directory
-bundle passed to `--mimosa-null-distribution`. The bundle must be built with
-the same `search_range` as `--mimosa-search-range` (default 10, Mimosa's own
-default is 5), `min_logerr=4`, the default `HybridEmpiricalLogTail`
-normalization and `sequences=comparison_sequences()`.
+(`motifhorde.comparison.comparison_sequences()`), not on the input FASTA files. Use `--comparison-criterion p-value --mimosa-mc-replicates 500
+--mimosa-mc-seed 127` for direct Monte Carlo comparison. Mimosa randomizes the
+query against fixed targets; raw p-values use `(exceedances + 1) / (replicates + 1)`
+and selection uses per-query Benjamini–Hochberg correction. The default search
+range is 10, `min_logerr=4`, and normalization is `EmpiricalLogTail`. The MC
+seed is independent of bootstrap `--seed`. `--jobs` controls bootstrap tasks.
+The default is 500 replicates and the minimum raw p-value is 1/501. For a
+single minimum p-value, BH at 0.05 can retain it in a family of up to 25
+targets; with more targets the outcome also depends on the other p-values.
+Increase `--mimosa-mc-replicates` for finer resolution at a computational cost.
+
+Mimosa uses JAX for comparisons. The default environment uses CPU; choose one
+GPU extra when compatible drivers are available:
+
+```bash
+# NVIDIA GPU with a compatible CUDA 13 driver
+uv sync --locked --extra cuda
+uv run --locked --extra cuda python -c "import jax; print(jax.devices())"
+uv run --locked --extra cuda motifhorde peaks.fa background.fa promoters.fa output/
+
+# AMD GPU with compatible ROCm 7 installed separately
+uv sync --locked --extra rocm
+JAX_PLATFORMS=rocm uv run --locked --extra rocm python -c "import jax; print(jax.devices())"
+JAX_PLATFORMS=rocm uv run --locked --extra rocm motifhorde peaks.fa background.fa promoters.fa output/
+```
+
+Use the same extra with `uv run` so synchronization retains the GPU packages.
+CUDA and ROCm extras cannot be selected together. JAX selects an available
+accelerator by default; set `JAX_PLATFORMS=cpu` to force CPU. Setting
+`JAX_PLATFORMS=rocm` requires ROCm instead of falling back to CPU. Consult the
+[JAX installation guide](https://docs.jax.dev/en/latest/installation.html) for
+driver and hardware compatibility. Selecting an extra installs a plugin; it
+does not install or configure the system GPU driver. The `rocm7-local` plugin
+requires an existing compatible ROCm installation.
 
 ### Optional Tomtom comparison
 
@@ -82,7 +110,7 @@ complete scores, and minimum overlap 1. There is no metric switch. The
 comparison criterion defaults to `p-value`, meaning **BH-adjusted raw Tomtom
 p-value**, with a default threshold of 0.05. This threshold is a starting
 setting, not a biological calibration. Tomtom's own q-values are diagnostic
-and do not drive selection. `score`, `--mimosa-null-distribution`, and
+and do not drive selection. `score`, Mimosa Monte Carlo options, and
 `--mimosa-search-range` are rejected with this backend.
 
 Directed comparisons use complete batches. The target set affects Tomtom's
@@ -239,7 +267,7 @@ tomtom_command="/path/to/tomtom")`; omit `comparison_criterion` to select the
 backend's default. Mimosa remains responsible for models and evaluation.
 
 See [MIGRATION.md](MIGRATION.md) for removed Python APIs and changes to
-comparison, output, and null-bundle contracts.
+comparison and output contracts.
 
 ## Development checks
 
