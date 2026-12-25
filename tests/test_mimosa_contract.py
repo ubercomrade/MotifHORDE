@@ -17,6 +17,12 @@ from mimosa import (
 from motifhorde.io import reconstruct_meme_counts
 
 
+def test_mimosa_native_rust_backend_is_installed():
+    import importlib.util
+
+    assert importlib.util.find_spec("mimosa._native") is not None
+
+
 def test_fasta_names_and_order_are_preserved(tmp_path):
     path = tmp_path / "input.fa"
     path.write_text(">first description\nACGT\n>second\nNNAA\n")

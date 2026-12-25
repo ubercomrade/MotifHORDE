@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import tempfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
@@ -16,6 +17,7 @@ from mimosa.errors import ModelFormatError
 
 from .external import (
     DEFAULT_BAMM_COMMAND,
+    DEFAULT_MEME2MEME_COMMAND,
     DEFAULT_MEME_COMMAND,
     # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
     DEFAULT_SLIMDIMONT_COMMAND,
@@ -122,6 +124,37 @@ def _read_indexed_models(
     return motifs
 
 
+def _compact_meme_text(text: str) -> str:
+    """Drop blank lines between a MOTIF line and its matrix for Mimosa's reader."""
+    compact: list[str] = []
+    for line in text.splitlines():
+        if not line.strip() and compact and compact[-1].startswith("MOTIF"):
+            continue
+        compact.append(line)
+    return "\n".join(compact) + ("\n" if compact else "")
+
+
+def _convert_meme_output(
+    source_path: str,
+    output_path: str,
+    command: str | None = None,
+) -> str:
+    """Normalize MEME or STREME output to compact MEME with external meme2meme."""
+    executable = resolve_command(
+        DEFAULT_MEME2MEME_COMMAND,
+        explicit=command,
+        env_var="HORDEMOTIFS_MEME2MEME_COMMAND",
+    )
+    result = run_checked([executable, source_path])
+    if not result.stdout.strip():
+        raise RuntimeError("meme2meme produced no MEME output")
+    normalized = _compact_meme_text(result.stdout)
+    Path(output_path).write_text(normalized, encoding="utf-8")
+    if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+        raise RuntimeError("meme2meme produced no MEME output")
+    return output_path
+
+
 def _run_streme(
     foreground: str,
     background: str,
@@ -129,6 +162,7 @@ def _run_streme(
     length: int,
     number_of_motifs: int,
     command: str | None = None,
+    meme2meme_command: str | None = None,
 ) -> str:
     os.makedirs(output_dir, exist_ok=True)
     output = os.path.join(output_dir, "motifs.meme")
@@ -157,7 +191,10 @@ def _run_streme(
     )
     if not result.stdout.strip():
         raise RuntimeError("STREME produced no MEME output")
-    Path(output).write_text(result.stdout, encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="streme_", dir=output_dir) as work_dir:
+        raw = os.path.join(work_dir, "streme.meme")
+        Path(raw).write_text(result.stdout, encoding="utf-8")
+        _convert_meme_output(raw, output, meme2meme_command)
     return output
 
 
@@ -203,9 +240,14 @@ def _read_xml_models(
 
 
 class StremeDiscoveryTool(MotifDiscoveryTool):
-    def __init__(self, command: str | None = None) -> None:
+    def __init__(
+        self,
+        command: str | None = None,
+        meme2meme_command: str | None = None,
+    ) -> None:
         super().__init__("streme")
         self.command = command
+        self.meme2meme_command = meme2meme_command
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
@@ -213,7 +255,13 @@ class StremeDiscoveryTool(MotifDiscoveryTool):
         _require_number_of_motifs(number_of_motifs)
         length = _require_length(kwargs)
         output = _run_streme(
-            foreground, background, output_dir, length, number_of_motifs, self.command
+            foreground,
+            background,
+            output_dir,
+            length,
+            number_of_motifs,
+            self.command,
+            self.meme2meme_command,
         )
         return _read_indexed_models(
             output, "meme", "Streme", number_of_motifs, expected_length=length
@@ -230,6 +278,7 @@ class MemeDiscoveryTool(MotifDiscoveryTool):
         maxsites: int | None = None,
         seed: int | None = None,
         threads: int | None = 1,
+        meme2meme_command: str | None = None,
     ) -> None:
         super().__init__("meme")
         self.command = command
@@ -239,6 +288,7 @@ class MemeDiscoveryTool(MotifDiscoveryTool):
         self.maxsites = maxsites
         self.seed = seed
         self.threads = threads
+        self.meme2meme_command = meme2meme_command
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
@@ -284,12 +334,15 @@ class MemeDiscoveryTool(MotifDiscoveryTool):
 
         result = run_checked(command)
         report = os.path.join(output_dir, "meme.txt")
-        if os.path.isfile(report) and os.path.getsize(report) > 0:
-            output = report
-        elif result.stdout.strip():
-            Path(output).write_text(result.stdout, encoding="utf-8")
-        else:
-            raise RuntimeError("MEME produced no model output")
+        with tempfile.TemporaryDirectory(prefix="meme_", dir=output_dir) as work_dir:
+            if os.path.isfile(report) and os.path.getsize(report) > 0:
+                source = report
+            elif result.stdout.strip():
+                source = os.path.join(work_dir, "meme.txt")
+                Path(source).write_text(result.stdout, encoding="utf-8")
+            else:
+                raise RuntimeError("MEME produced no model output")
+            _convert_meme_output(source, output, self.meme2meme_command)
         return _read_indexed_models(
             output, "meme", "Meme", number_of_motifs, expected_length=length
         )
@@ -297,11 +350,15 @@ class MemeDiscoveryTool(MotifDiscoveryTool):
 
 class BammDiscoveryTool(MotifDiscoveryTool):
     def __init__(
-        self, bamm_command: str | None = None, streme_command: str | None = None
+        self,
+        bamm_command: str | None = None,
+        streme_command: str | None = None,
+        meme2meme_command: str | None = None,
     ):
         super().__init__("bamm")
         self.bamm_command = bamm_command
         self.streme_command = streme_command
+        self.meme2meme_command = meme2meme_command
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
@@ -316,6 +373,7 @@ class BammDiscoveryTool(MotifDiscoveryTool):
             length,
             number_of_motifs,
             self.streme_command,
+            self.meme2meme_command,
         )
         executable = resolve_command(
             DEFAULT_BAMM_COMMAND,

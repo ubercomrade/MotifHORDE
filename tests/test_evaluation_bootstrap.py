@@ -10,33 +10,89 @@ from motifhorde.evaluation import (
     _precision_recall_curve,
     _roc_curve,
     _score_cutoff,
-    _bootstrap_indices,
-    _build_bootstrap_tasks,
+    null_max_threshold,
+    run_discovery_tasks,
+    shuffle_sequences,
 )
 
 
-def test_odd_even_and_seed_order(sequences, tmp_path):
-    tasks, test_batches = _build_bootstrap_tasks(
+def test_run_discovery_tasks_preserves_order_and_seed(tmp_path):
+    from motifhorde.discovery import MotifDiscoveryTool
+
+    calls = []
+
+    class RecordingTool(MotifDiscoveryTool):
+        def __init__(self):
+            super().__init__("fake")
+
+        def discover(
+            self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
+        ):
+            calls.append((foreground, kwargs))
+            return [object()]
+
+    tasks = [
+        {
+            "task_id": f"task_{index:04d}",
+            "index": index,
+            "params": {"length": 4},
+            "stage": "screening",
+            "fold": 0,
+            "fg_path": f"fg{index}.fa",
+            "bg_path": "bg.fa",
+            "output_dir": str(tmp_path / str(index)),
+            "number_of_motifs": 1,
+            "seed": 41 + index,
+        }
+        for index in range(2)
+    ]
+    results = run_discovery_tasks(RecordingTool(), tasks, jobs=1)
+
+    assert [result["task"]["index"] for result in results] == [0, 1]
+    assert [call[0] for call in calls] == ["fg0.fa", "fg1.fa"]
+
+
+def test_shuffle_sequences_preserves_composition_and_is_deterministic(sequences):
+    first = shuffle_sequences(sequences, 7)
+    second = shuffle_sequences(sequences, 7)
+
+    assert first == second
+    for original, shuffled in zip(sequences, first, strict=True):
+        assert sorted(original.tolist()) == sorted(shuffled.tolist())
+
+
+def test_null_max_threshold_is_deterministic(pwm_model, sequences):
+    from mimosa import EncodedSequences
+
+    evaluator = PerformanceEvaluator("peaks")
+    positives = EncodedSequences.from_strings(
+        ["ACGTACGTACGT", "TACGTACGTACG", "ACGTACGTACGT", "TACGTACGTACG"]
+    )
+    first = null_max_threshold(
+        [pwm_model],
+        evaluator,
+        positives,
         sequences,
+        0.1,
+        "pauROC",
+        shuffles=4,
+        alpha=0.05,
+        seed=11,
+    )
+    second = null_max_threshold(
+        [pwm_model],
+        evaluator,
+        positives,
         sequences,
-        {"length": [8, 10]},
-        str(tmp_path),
-        2,
-        41,
-        [f"p{i}" for i in range(len(sequences))],
-        [f"b{i}" for i in range(len(sequences))],
+        0.1,
+        "pauROC",
+        shuffles=4,
+        alpha=0.05,
+        seed=11,
     )
 
-    assert _bootstrap_indices(5, "odd") == ([0, 2, 4], [1, 3])
-    assert [task["task_id"] for task in tasks] == [
-        "task_0000",
-        "task_0001",
-        "task_0002",
-        "task_0003",
-    ]
-    assert [task["seed"] for task in tasks] == [42, 43, 44, 45]
-    assert [task["split"] for task in tasks] == ["odd", "even", "odd", "even"]
-    assert list(test_batches[0][0]) == list(sequences[1])
+    assert first == second
+    assert np.isfinite(first)
 
 
 def test_evaluator_does_not_mutate_mimosa_model(pwm_model, sequences):
@@ -50,7 +106,7 @@ def test_evaluator_does_not_mutate_mimosa_model(pwm_model, sequences):
         pwm_model,
         "task_0000:motif-0001",
         "task_0000",
-        "odd",
+        "validation",
         {"length": 4},
         stats,
     )

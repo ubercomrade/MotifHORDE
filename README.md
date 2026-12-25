@@ -1,12 +1,14 @@
 # MotifHORDE
 
-MotifHORDE orchestrates de novo motif discovery, odd/even bootstrap
-validation, motif comparison with Mimosa or optional Tomtom, and portable result export.
+MotifHORDE orchestrates de novo motif discovery with group-aware
+train/validation/test selection, motif comparison with Mimosa or optional
+Tomtom, and portable result export.
 
 ## Requirements
 
 - Python `>=3.12,<3.14`;
-- `mimosa-tool>=2.0.1,<2.1`;
+- `mimosa-tool>=2.1.0,<2.2` with the mandatory native Rust CPU backend
+  (`mimosa._native`);
 - external discovery programs on `PATH` or supplied explicitly.
 
 The conda-first environment installs every discovery program from Bioconda:
@@ -19,8 +21,10 @@ conda activate motifhorde
 uv sync --locked
 ```
 
-All discovery programs are external processes. MotifHORDE does not ship their
-binaries, JARs, or model artifacts.
+MotifHORDE remains a pure-Python package. Installing a published
+`mimosa-tool` wheel does not require a Rust toolchain; building Mimosa from
+source requires Rust. All discovery programs are external processes.
+MotifHORDE does not ship their binaries, JARs, or model artifacts.
 
 ## CLI
 
@@ -39,8 +43,10 @@ motifhorde peaks.fa background.fa promoters.fa output/ \
   --jobs 4
 ```
 
-`--seed` is accepted but currently has no effect with any enabled tool (only
-SiteGA used it).
+`--seed` (default `127`) controls the deterministic group-aware data splits,
+null shuffles and confirmation splits. It does not set the internal random
+seed of an external discovery tool; use the tool-specific option such as
+`--meme-seed` for that.
 
 By default, motifs are compared with Mimosa's profile comparison (weighted Jaccard over
 `-log10(ERR)` profiles, `min_logerr=4`); there is no metric option. All
@@ -50,35 +56,45 @@ comparisons run on a fixed set of 10,000 random sequences of length 100
 query against fixed targets; raw p-values use `(exceedances + 1) / (replicates + 1)`
 and selection uses per-query Benjamini–Hochberg correction. The default search
 range is 10, `min_logerr=4`, and normalization is `EmpiricalLogTail`. The MC
-seed is independent of bootstrap `--seed`. `--jobs` controls bootstrap tasks.
-The default is 500 replicates and the minimum raw p-value is 1/501. For a
-single minimum p-value, BH at 0.05 can retain it in a family of up to 25
-targets; with more targets the outcome also depends on the other p-values.
-Increase `--mimosa-mc-replicates` for finer resolution at a computational cost.
+seed is independent of split `--seed`. `--jobs` controls screening and
+confirmation discovery tasks. The default is 500 replicates and the minimum raw
+p-value is 1/501. For a single minimum p-value, BH at 0.05 can retain it in a
+family of up to 25 targets; with more targets the outcome also depends on the
+other p-values. Increase `--mimosa-mc-replicates` for finer resolution at a
+computational cost.
 
-Mimosa uses JAX for comparisons. The default environment uses CPU; choose one
-GPU extra when compatible drivers are available:
+Mimosa uses a native Rust CPU extension for scanning, comparison and Monte
+Carlo. There are no JAX or GPU extras; GPU accelerators and `JAX_PLATFORMS` are
+not used. The default environment is CPU-only.
 
-```bash
-# NVIDIA GPU with a compatible CUDA 13 driver
-uv sync --locked --extra cuda
-uv run --locked --extra cuda python -c "import jax; print(jax.devices())"
-uv run --locked --extra cuda motifhorde peaks.fa background.fa promoters.fa output/
+## Data split and validation workflow
 
-# AMD GPU with compatible ROCm 7 installed separately
-uv sync --locked --extra rocm
-JAX_PLATFORMS=rocm uv run --locked --extra rocm python -c "import jax; print(jax.devices())"
-JAX_PLATFORMS=rocm uv run --locked --extra rocm motifhorde peaks.fa background.fa promoters.fa output/
-```
+Discovery parameters are evaluated on a deterministic group-aware
+train/validation/test split (default `60/20/20`). Groups are parsed from
+`name::chrom:start-end(strand)` coordinates in FASTA names and merged when
+intervals overlap; `--split-groups NAME<TAB>GROUP` overrides them. Exact
+duplicate sequences are kept in the same group. If either validation or test
+has fewer than `--min-eval-peaks` (default 100) peaks, or the batch is smaller
+than 500 peaks, `--split-mode auto` switches to repeated group-aware CV
+(default 2 repeats, train fraction 0.8) with no separate test and validation
+metrics marked as such. Both foreground and background are split by role.
 
-Use the same extra with `uv run` so synchronization retains the GPU packages.
-CUDA and ROCm extras cannot be selected together. JAX selects an available
-accelerator by default; set `JAX_PLATFORMS=cpu` to force CPU. Setting
-`JAX_PLATFORMS=rocm` requires ROCm instead of falling back to CPU. Consult the
-[JAX installation guide](https://docs.jax.dev/en/latest/installation.html) for
-driver and hardware compatibility. Selecting an extra installs a plugin; it
-does not install or configure the system GPU driver. The `rocm7-local` plugin
-requires an existing compatible ROCm installation.
+For each parameter combination there is one discovery run on the train split.
+Each candidate is evaluated on validation against validation background. A
+family-wise validation gate uses the null-max distribution from
+composition-preserving shuffled validation peaks (`--validation-alpha 0.05`,
+`--null-shuffles 20`) unless `--validation-metric-threshold` is given
+explicitly. Only the selected `--metric` drives the gate and ranking; other
+metrics are recorded.
+
+Validation-passing motifs are deduplicated through the comparison backend.
+The top `--confirmation-top-k` (default 10) are checked on `--confirmation-splits`
+(default 2) alternative splits inside non-test data. A motif is `confirmed`
+when it is rediscovered in the required fraction (`--confirmation-min-fraction`,
+default 1.0); other validation-passing candidates are included as
+`exploratory` unless `--no-include-exploratory` is used. Selected parameters
+are refitted on train+validation only. Final models are evaluated once on the
+held-out test split; test metrics never drive selection.
 
 ### Optional Tomtom comparison
 
@@ -119,15 +135,15 @@ BH adjustment uses `mimosa.adjusted_pvalues` with these fixed families:
 
 | Stage | Query and targets | BH family per query |
 | --- | --- | --- |
-| Bootstrap and final redundancy removal | Items in descending validation quality against the complete same set | All earlier items, before greedy decisions; self-pairs excluded |
-| Odd/even matching | Selected odd motifs against all selected even motifs for one parameter combination | All even targets |
-| Full-data assignment | Every full-data model against unique records from the selected odd/even pairs for one parameter combination | All these targets, before assigning any models |
+| Validation and final redundancy removal | Items in descending validation quality against the complete same set | All earlier items, before greedy decisions; self-pairs excluded |
+| Confirmation | Shortlist query against all motifs discovered in one confirmation split for its parameter group | All discovered targets in that split |
+| Final refit assignment | Refit-model query against all selected target candidates for its parameter group | All selected targets for that group, before assigning any models |
 
 Greedy redundancy removal still checks similarity only against already kept
-items, using adjustments computed over the fixed family. Assignment retains
-the existing mean-of-two-comparisons ranking and stable tie order; that mean
-is a ranking heuristic, not a combined p-value or a global FDR guarantee.
-Malformed or incomplete Tomtom output is an error, not an empty match set.
+items, using adjustments computed over the fixed family. Assignment is a
+one-to-one greedy match ordered by validation quality with a fallback to the
+validated candidate model when no refit model is similar. Malformed or
+incomplete Tomtom output is an error, not an empty match set.
 
 <!-- SITEGA-DISABLED: SiteGA CLI usage
 SiteGA uses `--lpd` for the maximum LPD distance (`1..6`) and `--features` for
@@ -171,8 +187,9 @@ must be sorted from the strongest peak to the weakest.
 The background FASTA is passed to SlimDimont as its own negative input
 (`bg=`), not merged into the peaks. Every background sequence has zero weight
 for the bound class and a uniform position distribution. The peak weights are
-ranked among the peaks only, so the background does not change them. In
-bootstrap tasks each half of the peaks is trained with the whole background.
+ranked among the peaks only, so the background does not change them. Each
+screening and confirmation task trains on the train portion of both foreground
+and background.
 
 SlimDimont accepts only A, C, G, and T. Any other symbol (`N`, IUPAC codes) in
 the peaks or the background is replaced by a random nucleotide drawn with the
@@ -187,21 +204,33 @@ Executable resolution is CLI option, environment variable, then `PATH`:
 | --- | --- | --- |
 | MEME | `--meme-command` | `HORDEMOTIFS_MEME_COMMAND` |
 | STREME | `--streme-command` | `HORDEMOTIFS_STREME_COMMAND` |
+| `meme2meme` (MEME/STREME/BaMM output conversion) | `--meme2meme-command` | `HORDEMOTIFS_MEME2MEME_COMMAND` |
 | BaMM | `--bamm-command` | `HORDEMOTIFS_BAMM_COMMAND` |
 | SlimDimont (`dimont` and `slim`) | `--slimdimont-command` | `HORDEMOTIFS_SLIMDIMONT_COMMAND` |
 | Tomtom (optional comparison) | `--tomtom-command` | `HORDEMOTIFS_TOMTOM_COMMAND` |
 
-The default commands are `streme`, `meme`, `BaMMmotif`, and `slimdimont`.
+The default commands are `streme`, `meme`, `meme2meme`, `BaMMmotif`, and
+`slimdimont`. MEME/STREME output is normalized to compact MEME with the
+external `meme2meme` command from the MEME Suite before Mimosa reads the
+models; this keeps full MEME 5.5.x text output usable without duplicating a
+parser in MotifHORDE.
 
 ## Output
 
 Results are written below `OUTPUT_DIR/<tool>`:
 
 ```text
-bootstrap/
+splits.json
+screening/
   tasks/task_0000/...
-  models/<task-id>
+  models/<candidate-id>
   statistics.json
+  comparisons.jsonl  # Tomtom only
+confirmation/
+  tasks/task_0000/...
+  models/<candidate-id>
+  statistics.json
+  comparisons.jsonl  # Tomtom only
 motifs/
   models/rank_001_<name>
   models/all_motifs_in_pfm_form.meme
@@ -209,26 +238,31 @@ motifs/
   comparisons.jsonl  # Tomtom only
 ```
 
-Every model is a Mimosa portable directory bundle. `statistics.json` contains
-`schema_version`, `tool`, an ordered `motifs` list, and a `comparison` object
-with backend, criterion, threshold and comparison-sequence fingerprint.
-Tomtom adds its version, command, options, projection and BH-family contract.
-Bootstrap entries have
-`id`, `model`, `name`, `split`, `params`, and `metrics`; final entries have
-`rank`, `model`, `name`, `params`, and `metrics`. The combined
+`statistics.json` files use `schema_version: 2` and include `stage`, `tool`,
+an ordered `motifs` list, and `comparison` metadata with backend, criterion,
+threshold and comparison-sequence fingerprint. Tomtom adds version, command,
+options, projection and BH-family contract. Screening entries record
+`validation_metrics`, `gate_pass`, `gate_reason` and `gate_threshold`;
+confirmation entries record `stability`, `splits_checked` and `splits_matched`;
+final entries record `tier` (`confirmed` or `exploratory`), `stability`,
+`fit_source` (`refit` or `fallback`), `validation_metrics` and `test_metrics`
+(null in CV fallback). `splits.json` records the split settings, role
+indices/names and sequence fingerprints. The combined
 `all_motifs_in_pfm_form.meme` export reports the real per-motif site count
-(`nsites`) reconstructed from the promoters instead of a placeholder.
+(`nsites`) reconstructed from promoters instead of a placeholder.
 
-For Tomtom, `motifs/comparisons.jsonl` records one versioned JSON object per
-batch, including ordered query/target identities, target indices in each BH
-family and every raw p/E/q-value, adjusted p-value, offset, overlap and
-orientation. Results use query-major then target-major order; positional
-indices distinguish duplicate names. Pairs outside a BH family have a null
-adjusted p-value. Existing reports are protected from overwrite with the
-other result files. The report can grow quadratically with batch size.
+For Tomtom, each stage directory gets its own `comparisons.jsonl` report of
+versioned JSON objects per batch, including ordered query/target identities,
+target indices in each BH family and every raw p/E/q-value, adjusted p-value,
+offset, overlap and orientation. Results use query-major then target-major
+order; positional indices distinguish duplicate names. Pairs outside a BH
+family have a null adjusted p-value. Existing reports are protected from
+overwrite with the other result files. The report can grow quadratically with
+batch size.
 
-Existing result bundles are never overwritten. Regenerate old pickle/joblib
-outputs from discovery inputs or interoperable MEME data.
+Existing result bundles are never overwritten. Legacy results under
+`bootstrap/` are left untouched and new runs use the layout above. Regenerate
+old pickle/joblib outputs from discovery inputs or interoperable MEME data.
 
 <!-- SITEGA-DISABLED: SiteGA manifest section, the table row for
 `--sitega-command` / `HORDEMOTIFS_SITEGA_COMMAND` was removed from the
@@ -260,9 +294,11 @@ pfm = reconstruct_pfm(model, sequences, TopFractionHits(0.10, BestPerSequence())
 ```
 
 MotifHORDE-specific helpers are limited to external discovery adapters,
-evaluation, orchestration, discovery FASTA variants, and combined MEME PFM
-export. There is no `GenericModel` or pickle loader. Select Tomtom in the
-pipeline with `DeNovoPipeline(..., comparison_backend="tomtom",
+group-aware data splits, evaluation, orchestration, discovery FASTA variants,
+and combined MEME PFM export. There is no `GenericModel` or pickle loader.
+Use `SplitSettings` and the validation/confirmation keyword arguments on
+`DeNovoPipeline` for the Python API. Select Tomtom in the pipeline with
+`DeNovoPipeline(..., comparison_backend="tomtom",
 tomtom_command="/path/to/tomtom")`; omit `comparison_criterion` to select the
 backend's default. Mimosa remains responsible for models and evaluation.
 

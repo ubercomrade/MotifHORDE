@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from .discovery import (
 from .evaluation import PerformanceEvaluator
 from .external import (
     DEFAULT_BAMM_COMMAND,
+    DEFAULT_MEME2MEME_COMMAND,
     DEFAULT_MEME_COMMAND,
     # SITEGA-DISABLED: DEFAULT_SITEGA_COMMAND,
     DEFAULT_SLIMDIMONT_COMMAND,
@@ -32,6 +34,7 @@ from .external import (
 )
 from .io import read_peak_signals
 from .pipeline import DeNovoPipeline
+from .splitting import SplitSettings, read_group_table
 
 
 def parse_range(value: str) -> list[int]:
@@ -49,9 +52,22 @@ def parse_range(value: str) -> list[int]:
     return result
 
 
+def parse_split_ratios(value: str) -> tuple[float, float, float]:
+    parts = re.split(r"[,/]", value.strip())
+    if len(parts) != 3:
+        raise ValueError("split ratios must contain three values")
+    try:
+        values = [float(part) for part in parts]
+    except ValueError:
+        raise ValueError("split ratios must be numbers") from None
+    if all(number > 1 for number in values) and abs(sum(values) - 100) < 1e-6:
+        values = [number / 100.0 for number in values]
+    return values[0], values[1], values[2]
+
+
 def create_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="MotifHORDE de novo motif discovery with odd/even bootstrap validation"
+        description="MotifHORDE de novo motif discovery with train/validation/test validation"
     )
     parser.add_argument("foreground")
     parser.add_argument("background")
@@ -83,6 +99,10 @@ def create_arg_parser() -> argparse.ArgumentParser:
     # SITEGA-DISABLED-END
     discovery.add_argument("--meme-command")
     discovery.add_argument("--streme-command")
+    discovery.add_argument(
+        "--meme2meme-command",
+        help="MEME Suite meme2meme used to normalize MEME and STREME output",
+    )
     discovery.add_argument("--bamm-command")
     # SITEGA-DISABLED: discovery.add_argument("--sitega-command")
     discovery.add_argument(
@@ -143,6 +163,88 @@ def create_arg_parser() -> argparse.ArgumentParser:
         choices=["auROC", "auPRC", "pauROC", "pauPRC"],
         default="pauROC",
     )
+    evaluation.add_argument(
+        "--validation-metric-threshold",
+        type=float,
+        help="explicit validation gate threshold for --metric; overrides null calibration",
+    )
+    evaluation.add_argument(
+        "--validation-alpha",
+        type=float,
+        default=0.05,
+        help="family-wise alpha for null validation gate (default: 0.05)",
+    )
+    evaluation.add_argument(
+        "--null-shuffles",
+        type=int,
+        default=20,
+        help="number of composition-preserving shuffles for null calibration (default: 20)",
+    )
+
+    split = parser.add_argument_group("data split and confirmation")
+    split.add_argument(
+        "--split-ratios",
+        default="0.6,0.2,0.2",
+        help="train,validation,test sequence fractions (default: 0.6,0.2,0.2)",
+    )
+    split.add_argument(
+        "--split-groups",
+        help="two-column table mapping sequence name to split group",
+    )
+    split.add_argument(
+        "--min-eval-peaks",
+        type=int,
+        default=100,
+        help="minimum validation and test peaks for holdout mode (default: 100)",
+    )
+    split.add_argument(
+        "--split-mode",
+        choices=["auto", "holdout", "cv"],
+        default="auto",
+        help="split mode; auto falls back to repeated CV for small batches",
+    )
+    split.add_argument(
+        "--cv-repeats",
+        type=int,
+        default=2,
+        help="repeated splits in CV fallback (default: 2)",
+    )
+    split.add_argument(
+        "--cv-train-fraction",
+        type=float,
+        default=0.8,
+        help="training fraction inside each CV split (default: 0.8)",
+    )
+    split.add_argument(
+        "--confirmation-top-k",
+        type=int,
+        default=10,
+        help="maximum validation candidates sent to confirmation (default: 10)",
+    )
+    split.add_argument(
+        "--confirmation-splits",
+        type=int,
+        default=2,
+        help="number of non-test confirmation splits (default: 2)",
+    )
+    split.add_argument(
+        "--confirmation-train-fraction",
+        type=float,
+        default=0.7,
+        help="training fraction inside each confirmation split (default: 0.7)",
+    )
+    split.add_argument(
+        "--confirmation-min-fraction",
+        type=float,
+        default=1.0,
+        help="required rediscovery fraction for confirmed tier (default: 1.0)",
+    )
+    split.add_argument(
+        "--include-exploratory",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="include validation-passing candidates not confirmed by stability",
+    )
 
     comparison = parser.add_argument_group("motif comparison")
     comparison.add_argument(
@@ -173,8 +275,9 @@ def create_arg_parser() -> argparse.ArgumentParser:
     other.add_argument(
         "--seed",
         type=int,
-        help="base seed for bootstrap tasks; currently has no effect for any "
-        "enabled discovery tool",
+        default=127,
+        help="base seed for data splits, null calibration and confirmation "
+        "(default: 127)",
     )
     other.add_argument("-v", "--verbose", action="store_true")
     return parser
@@ -254,6 +357,45 @@ def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
         parser.error(f"--dimont-order must be between 0 and {DIMONT_MAX_ORDER}")
     if args.tool == "slim" and args.slim_distance < 1:
         parser.error("--slim-distance must be at least 1")
+    if args.seed < 0:
+        parser.error("--seed must be non-negative")
+    try:
+        train, validation, test = parse_split_ratios(args.split_ratios)
+        SplitSettings(
+            train_fraction=train,
+            validation_fraction=validation,
+            test_fraction=test,
+            seed=args.seed,
+            min_eval_peaks=args.min_eval_peaks,
+            mode=args.split_mode,
+            cv_repeats=args.cv_repeats,
+            cv_train_fraction=args.cv_train_fraction,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.validation_metric_threshold is not None and not isfinite(
+        args.validation_metric_threshold
+    ):
+        parser.error("--validation-metric-threshold must be finite")
+    if not 0 < args.validation_alpha < 1:
+        parser.error("--validation-alpha must lie strictly between 0 and 1")
+    if args.null_shuffles < 1:
+        parser.error("--null-shuffles must be positive")
+    if args.confirmation_top_k < 1:
+        parser.error("--confirmation-top-k must be positive")
+    if args.confirmation_splits < 1:
+        parser.error("--confirmation-splits must be positive")
+    if not 0 < args.confirmation_train_fraction < 1:
+        parser.error("--confirmation-train-fraction must lie strictly between 0 and 1")
+    if not 0 <= args.confirmation_min_fraction <= 1:
+        parser.error("--confirmation-min-fraction must lie in [0, 1]")
+    if args.split_groups is not None:
+        if not os.path.isfile(args.split_groups):
+            parser.error(f"--split-groups file not found: {args.split_groups}")
+        try:
+            read_group_table(args.split_groups)
+        except ValueError as exc:
+            parser.error(str(exc))
 
 
 def _command_exists(command: str) -> bool:
@@ -276,6 +418,12 @@ _SLIMDIMONT_REQUIREMENT = CommandRequirement(
     "slimdimont_command",
     "HORDEMOTIFS_SLIMDIMONT_COMMAND",
 )
+_MEME2MEME_REQUIREMENT = CommandRequirement(
+    "meme2meme",
+    DEFAULT_MEME2MEME_COMMAND,
+    "meme2meme_command",
+    "HORDEMOTIFS_MEME2MEME_COMMAND",
+)
 
 TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
     "streme": (
@@ -285,11 +433,13 @@ TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
             "streme_command",
             "HORDEMOTIFS_STREME_COMMAND",
         ),
+        _MEME2MEME_REQUIREMENT,
     ),
     "meme": (
         CommandRequirement(
             "MEME", DEFAULT_MEME_COMMAND, "meme_command", "HORDEMOTIFS_MEME_COMMAND"
         ),
+        _MEME2MEME_REQUIREMENT,
     ),
     "bamm": (
         CommandRequirement(
@@ -298,6 +448,7 @@ TOOL_COMMANDS: dict[str, tuple[CommandRequirement, ...]] = {
             "streme_command",
             "HORDEMOTIFS_STREME_COMMAND",
         ),
+        _MEME2MEME_REQUIREMENT,
         CommandRequirement(
             "BaMMmotif",
             DEFAULT_BAMM_COMMAND,
@@ -339,7 +490,10 @@ def check_dependencies(args: argparse.Namespace) -> None:
 
 
 def _build_streme(args: argparse.Namespace) -> MotifDiscoveryTool:
-    return StremeDiscoveryTool(args.streme_command)
+    return StremeDiscoveryTool(
+        args.streme_command,
+        meme2meme_command=args.meme2meme_command,
+    )
 
 
 def _build_meme(args: argparse.Namespace) -> MotifDiscoveryTool:
@@ -351,11 +505,16 @@ def _build_meme(args: argparse.Namespace) -> MotifDiscoveryTool:
         maxsites=args.meme_maxsites,
         seed=args.meme_seed,
         threads=1,
+        meme2meme_command=args.meme2meme_command,
     )
 
 
 def _build_bamm(args: argparse.Namespace) -> MotifDiscoveryTool:
-    return BammDiscoveryTool(args.bamm_command, args.streme_command)
+    return BammDiscoveryTool(
+        args.bamm_command,
+        args.streme_command,
+        meme2meme_command=args.meme2meme_command,
+    )
 
 
 def _read_signals(args: argparse.Namespace) -> dict[str, float] | None:
@@ -442,9 +601,25 @@ def main_cli(argv: list[str] | None = None) -> None:
     validate_args(parser, args)
     check_dependencies(args)
     discovery_params = setup_discovery_params(args)
+    train, validation, test = parse_split_ratios(args.split_ratios)
+    split_settings = SplitSettings(
+        train_fraction=train,
+        validation_fraction=validation,
+        test_fraction=test,
+        seed=args.seed,
+        min_eval_peaks=args.min_eval_peaks,
+        mode=args.split_mode,
+        cv_repeats=args.cv_repeats,
+        cv_train_fraction=args.cv_train_fraction,
+    )
+    split_groups = (
+        read_group_table(args.split_groups) if args.split_groups is not None else None
+    )
+    signals = _read_signals(args)
     if args.verbose:
         print(f"Discovery tool: {args.tool}")
         print(f"Discovery parameters: {discovery_params}")
+        print(f"Split: {split_settings}")
         print(f"Jobs: {_resolve_jobs(args.jobs)}")
 
     pipeline = DeNovoPipeline(
@@ -457,10 +632,20 @@ def main_cli(argv: list[str] | None = None) -> None:
         fpr_threshold=args.fpr,
         number_of_motifs=args.nmotifs,
         jobs=_resolve_jobs(args.jobs),
-        seed=args.seed,
         mimosa_search_range=args.mimosa_search_range,
         comparison_backend=args.comparison_backend,
         tomtom_command=args.tomtom_command,
+        split_settings=split_settings,
+        split_groups=split_groups,
+        signals=signals,
+        null_shuffles=args.null_shuffles,
+        validation_metric_threshold=args.validation_metric_threshold,
+        validation_alpha=args.validation_alpha,
+        confirmation_top_k=args.confirmation_top_k,
+        confirmation_splits=args.confirmation_splits,
+        confirmation_train_fraction=args.confirmation_train_fraction,
+        confirmation_min_fraction=args.confirmation_min_fraction,
+        include_exploratory=args.include_exploratory,
     )
     pipeline.run(
         args.foreground,

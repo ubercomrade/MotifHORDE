@@ -9,6 +9,7 @@ import subprocess
 
 DEFAULT_MEME_COMMAND = "meme"
 DEFAULT_STREME_COMMAND = "streme"
+DEFAULT_MEME2MEME_COMMAND = "meme2meme"
 DEFAULT_BAMM_COMMAND = "BaMMmotif"
 # Launcher of the bioconda ``dimont`` package; it trains both the ``dimont`` and
 # the ``slim`` model.

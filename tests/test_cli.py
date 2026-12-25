@@ -7,6 +7,7 @@ from motifhorde.cli import (
     create_arg_parser,
     main_cli,
     parse_range,
+    parse_split_ratios,
     setup_discovery_params,
     setup_discovery_tool,
     validate_args,
@@ -111,8 +112,8 @@ def test_parse_range_rejects_zero_step_and_empty_results(value):
 
 def _expect_system_exit(argv: list[str]) -> None:
     parser = create_arg_parser()
-    args = parser.parse_args(["fg.fa", "bg.fa", "pr.fa", "out", *argv])
     with pytest.raises(SystemExit):
+        args = parser.parse_args(["fg.fa", "bg.fa", "pr.fa", "out", *argv])
         validate_args(parser, args)
 
 
@@ -250,6 +251,7 @@ def test_check_dependencies_accepts_explicit_commands(tmp_path, monkeypatch):
     for env in (
         "HORDEMOTIFS_STREME_COMMAND",
         "HORDEMOTIFS_MEME_COMMAND",
+        "HORDEMOTIFS_MEME2MEME_COMMAND",
         "HORDEMOTIFS_BAMM_COMMAND",
         # SITEGA-DISABLED: "HORDEMOTIFS_SITEGA_COMMAND",
         "HORDEMOTIFS_SLIMDIMONT_COMMAND",
@@ -258,10 +260,22 @@ def test_check_dependencies_accepts_explicit_commands(tmp_path, monkeypatch):
     executable = tmp_path / "fake-tool"
     executable.touch()
     cases = {
-        "streme": ["--streme-command", str(executable)],
-        "meme": ["--meme-command", str(executable)],
+        "streme": [
+            "--streme-command",
+            str(executable),
+            "--meme2meme-command",
+            str(executable),
+        ],
+        "meme": [
+            "--meme-command",
+            str(executable),
+            "--meme2meme-command",
+            str(executable),
+        ],
         "bamm": [
             "--streme-command",
+            str(executable),
+            "--meme2meme-command",
             str(executable),
             "--bamm-command",
             str(executable),
@@ -328,6 +342,7 @@ def test_tomtom_dependency_is_only_required_for_selected_backend(
 ):
     command, _ = fake_tomtom
     monkeypatch.setenv("HORDEMOTIFS_STREME_COMMAND", str(command))
+    monkeypatch.setenv("HORDEMOTIFS_MEME2MEME_COMMAND", str(command))
     monkeypatch.setenv("HORDEMOTIFS_TOMTOM_COMMAND", "/nonexistent/tomtom")
     check_dependencies(_parse([]))
     with pytest.raises(RuntimeError, match="Tomtom dependency missing"):
@@ -335,3 +350,168 @@ def test_tomtom_dependency_is_only_required_for_selected_backend(
     check_dependencies(
         _parse(["--comparison-backend", "tomtom", "--tomtom-command", str(command)])
     )
+
+
+def test_check_dependencies_requires_meme2meme_for_meme_suite_tools(monkeypatch):
+    monkeypatch.setenv("HORDEMOTIFS_STREME_COMMAND", "/bin/true")
+    monkeypatch.setenv("HORDEMOTIFS_MEME_COMMAND", "/bin/true")
+    monkeypatch.setenv("HORDEMOTIFS_BAMM_COMMAND", "/bin/true")
+    monkeypatch.setenv("HORDEMOTIFS_MEME2MEME_COMMAND", "/nonexistent/meme2meme")
+    for tool in ("streme", "meme", "bamm"):
+        with pytest.raises(RuntimeError, match="meme2meme dependency missing"):
+            check_dependencies(_parse(["-t", tool]))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("0.6,0.2,0.2", (0.6, 0.2, 0.2)),
+        ("60/20/20", (0.6, 0.2, 0.2)),
+        ("0.7, 0.15, 0.15", (0.7, 0.15, 0.15)),
+    ],
+)
+def test_parse_split_ratios_accepts_fractions_and_percentages(value, expected):
+    assert parse_split_ratios(value) == expected
+
+
+@pytest.mark.parametrize("value", ["0.6,0.4", "0.6,0.2,0.2,0.1", "a,b,c"])
+def test_parse_split_ratios_rejects_malformed_values(value):
+    with pytest.raises(ValueError):
+        parse_split_ratios(value)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--split-ratios", "0.5,0.2,0.2"],
+        ["--split-ratios=-0.1,0.5,0.6"],
+        ["--seed", "-1"],
+        ["--min-eval-peaks", "0"],
+        ["--split-mode", "bad"],
+        ["--cv-repeats", "0"],
+        ["--cv-train-fraction", "1"],
+        ["--validation-alpha", "0"],
+        ["--validation-alpha", "1"],
+        ["--validation-metric-threshold", "nan"],
+        ["--null-shuffles", "0"],
+        ["--confirmation-top-k", "0"],
+        ["--confirmation-splits", "0"],
+        ["--confirmation-train-fraction", "0"],
+        ["--confirmation-min-fraction", "1.1"],
+        ["--split-groups", "/nonexistent/groups.tsv"],
+    ],
+)
+def test_validate_args_rejects_invalid_split_and_validation_settings(argv):
+    _expect_system_exit(argv)
+
+
+def test_validate_args_accepts_new_defaults_and_options(tmp_path):
+    groups = tmp_path / "groups.tsv"
+    groups.write_text("fg\tg1\nbg\tg2\n")
+    args = _parse(
+        [
+            "--split-ratios",
+            "0.7,0.15,0.15",
+            "--seed",
+            "12",
+            "--split-mode",
+            "holdout",
+            "--min-eval-peaks",
+            "5",
+            "--validation-metric-threshold",
+            "0.5",
+            "--validation-alpha",
+            "0.01",
+            "--null-shuffles",
+            "3",
+            "--confirmation-top-k",
+            "3",
+            "--confirmation-splits",
+            "3",
+            "--confirmation-train-fraction",
+            "0.6",
+            "--confirmation-min-fraction",
+            "0.5",
+            "--no-include-exploratory",
+            "--split-groups",
+            str(groups),
+        ]
+    )
+
+    validate_args(create_arg_parser(), args)
+
+    assert args.seed == 12
+    assert args.split_mode == "holdout"
+    assert args.validation_metric_threshold == 0.5
+    assert args.null_shuffles == 3
+    assert args.confirmation_top_k == 3
+    assert args.confirmation_splits == 3
+    assert args.confirmation_min_fraction == 0.5
+    assert args.include_exploratory is False
+    assert args.split_groups == str(groups)
+
+
+def test_validate_args_rejects_malformed_group_table(tmp_path):
+    groups = tmp_path / "groups.tsv"
+    groups.write_text("fg\tg1\nfg\tg2\n")
+    _expect_system_exit(["--split-groups", str(groups)])
+
+
+def test_main_cli_runs_full_pipeline_with_fake_streme(tmp_path):
+    import json
+    import os
+
+    command = tmp_path / "streme-fake"
+    meme = (
+        "MEME version 4\n\nALPHABET= ACGT\n\nstrands: + -\n\n"
+        "MOTIF Fake\n"
+        "letter-probability matrix: alength= 4 w= 4 nsites= 20 E= 0\n"
+        + "0.25 0.25 0.25 0.25\n"
+        * 4
+    )
+    command.write_text(
+        f"#!/usr/bin/env python3\nimport sys\nsys.stdout.write({meme!r})\n"
+    )
+    command.chmod(command.stat().st_mode | 0o111)
+    foreground = tmp_path / "foreground.fa"
+    background = tmp_path / "background.fa"
+    promoters = tmp_path / "promoters.fa"
+    for path in (foreground, background, promoters):
+        path.write_text(
+            ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n"
+            ">three\nGTACGTACGTAC\n>four\nCGTACGTACGTA\n"
+        )
+
+    main_cli(
+        [
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(promoters),
+            os.fspath(tmp_path / "output"),
+            "--tool",
+            "streme",
+            "--streme-command",
+            os.fspath(command),
+            "--meme2meme-command",
+            os.fspath(command),
+            "--length",
+            "4",
+            "--nmotifs",
+            "1",
+            "--min-eval-peaks",
+            "1",
+            "--validation-metric-threshold",
+            "-1",
+            "--comparison-threshold",
+            "-1",
+            "--confirmation-splits",
+            "1",
+        ]
+    )
+    root = tmp_path / "output/streme"
+    assert (root / "splits.json").is_file()
+    assert (root / "screening/statistics.json").is_file()
+    assert (root / "confirmation/statistics.json").is_file()
+    stats = json.loads((root / "motifs/statistics.json").read_text())
+    assert stats["schema_version"] == 2
+    assert len(stats["motifs"]) >= 1

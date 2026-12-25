@@ -6,27 +6,73 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from mimosa import PWM, EncodedSequences, read_model
+from mimosa import PWM, EncodedSequences, read_fasta, read_model
 
-from motifhorde.comparison import ComparisonSettings, MatchedPair, comparison_sequences
+from motifhorde.comparison import ComparisonSettings, comparison_sequences
 from motifhorde.discovery import MotifDiscoveryTool
 from motifhorde.evaluation import EvaluatedMotif, PerformanceEvaluator
 from motifhorde.pipeline import DeNovoPipeline, FinalMotif, _select_nonredundant
+from motifhorde.splitting import DataSplits, SplitFold, SplitSettings
 from motifhorde.tomtom import TomtomResult
 
 
 class FakeDiscovery(MotifDiscoveryTool):
-    def __init__(self, model):
+    def __init__(self, model, calls=None):
         super().__init__("fake")
         self.model = model
+        self.calls = calls
 
     def discover(
         self, foreground, background, output_dir, number_of_motifs, *args, **kwargs
     ):
+        if self.calls is not None:
+            foreground_sequences, foreground_names = read_fasta(foreground)
+            background_sequences, background_names = read_fasta(background)
+            self.calls.append(
+                {
+                    "foreground_count": len(foreground_sequences),
+                    "foreground_names": tuple(foreground_names),
+                    "background_count": len(background_sequences),
+                    "background_names": tuple(background_names),
+                    "number_of_motifs": number_of_motifs,
+                    "params": dict(kwargs),
+                }
+            )
         return [
             replace(self.model, name=f"Fake-{index}")
             for index in range(1, number_of_motifs + 1)
         ]
+
+
+def _settings(**overrides):
+    values = {"min_eval_peaks": 1, "seed": 41}
+    values.update(overrides)
+    return SplitSettings(**values)
+
+
+def _write_small_fasta(tmp_path):
+    foreground = tmp_path / "foreground.fa"
+    background = tmp_path / "background.fa"
+    promoters = tmp_path / "promoters.fa"
+    for path in (foreground, background, promoters):
+        path.write_text(
+            ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n"
+            ">three\nGTACGTACGTAC\n>four\nCGTACGTACGTA\n"
+        )
+    return foreground, background, promoters
+
+
+def _run(pipeline, tmp_path, output_name="output", paths=None):
+    foreground, background, promoters = paths or _write_small_fasta(tmp_path)
+    pipeline.run(
+        os.fspath(foreground),
+        os.fspath(background),
+        os.fspath(promoters),
+        os.fspath(tmp_path / output_name),
+        {"length": [4]},
+        "pauROC",
+    )
+    return tmp_path / output_name / "fake"
 
 
 def _sequences_with_rare_sites(site: str) -> tuple[PWM, EncodedSequences]:
@@ -54,11 +100,13 @@ def test_select_nonredundant_keeps_best_of_similar_motifs():
         replace(pwm_model, name="Similar"),
         "worse",
         "task_0000",
-        "odd",
+        "validation",
         {},
         {"pauROC": 0.4},
     )
-    best = EvaluatedMotif(pwm_model, "best", "task_0001", "odd", {}, {"pauROC": 0.9})
+    best = EvaluatedMotif(
+        pwm_model, "best", "task_0001", "validation", {}, {"pauROC": 0.9}
+    )
     settings = ComparisonSettings(criterion="score", threshold=0.9)
 
     kept = _select_nonredundant(
@@ -111,119 +159,309 @@ def test_pipeline_rejects_invalid_mc_options(kwargs):
         DeNovoPipeline(FakeDiscovery(None), PerformanceEvaluator("peaks"), **kwargs)
 
 
-def test_pipeline_writes_versioned_bundles_and_refuses_overwrite(tmp_path, pwm_model):
-    foreground = tmp_path / "foreground.fa"
-    background = tmp_path / "background.fa"
-    promoters = tmp_path / "promoters.fa"
-    for path in (foreground, background, promoters):
-        path.write_text(
-            ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n>three\nACGTACGTACGT\n>four\nTACGTACGTACG\n"
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"null_shuffles": 0},
+        {"validation_alpha": 0.0},
+        {"validation_alpha": 1.0},
+        {"confirmation_top_k": 0},
+        {"confirmation_splits": 0},
+        {"confirmation_train_fraction": 1.0},
+        {"confirmation_min_fraction": 1.1},
+        {"include_exploratory": "yes"},
+    ],
+)
+def test_pipeline_rejects_invalid_validation_settings(kwargs):
+    with pytest.raises(ValueError):
+        DeNovoPipeline(FakeDiscovery(None), PerformanceEvaluator("peaks"), **kwargs)
+
+
+def test_pipeline_rejects_conflicting_seed_and_split_settings():
+    with pytest.raises(ValueError, match="seed conflicts"):
+        DeNovoPipeline(
+            FakeDiscovery(None),
+            PerformanceEvaluator("peaks"),
+            seed=1,
+            split_settings=_settings(seed=2),
         )
-    output = tmp_path / "output"
+
+
+def test_pipeline_writes_versioned_bundles_and_refuses_overwrite(tmp_path, pwm_model):
     pipeline = DeNovoPipeline(
         FakeDiscovery(pwm_model),
         PerformanceEvaluator("peaks"),
         comparison_threshold=-1,
+        validation_metric_threshold=-1,
         number_of_motifs=1,
+        split_settings=_settings(),
     )
+    root = _run(pipeline, tmp_path)
 
-    pipeline.run(
-        os.fspath(foreground),
-        os.fspath(background),
-        os.fspath(promoters),
-        os.fspath(output),
-        {"length": [4]},
-        "pauROC",
-    )
-
-    root = output / "fake"
-    bootstrap_stats = json.loads((root / "bootstrap" / "statistics.json").read_text())
-    final_stats = json.loads((root / "motifs" / "statistics.json").read_text())
-    assert bootstrap_stats["schema_version"] == 1
-    assert bootstrap_stats["motifs"][0]["split"] == "odd"
-    assert final_stats["schema_version"] == 1
-    assert list((root / "bootstrap" / "models").iterdir())
-    assert not list(root.rglob("*.pkl"))
-    assert not list(root.glob("profile_cache_*"))
-    for entry in bootstrap_stats["motifs"]:
-        assert read_model(root / "bootstrap" / entry["model"]).name == entry["name"]
+    splits = json.loads((root / "splits.json").read_text())
+    assert splits["mode"] == "holdout"
+    assert splits["foreground"]["group_source"] == "sequences"
+    assert set(splits["foreground"]["folds"][0]["roles"]) == {
+        "train",
+        "validation",
+        "test",
+    }
+    screening = json.loads((root / "screening" / "statistics.json").read_text())
+    confirmation = json.loads((root / "confirmation" / "statistics.json").read_text())
+    final = json.loads((root / "motifs" / "statistics.json").read_text())
+    assert screening["schema_version"] == 2
+    assert screening["stage"] == "screening"
+    assert screening["split"]["holdout"] is True
+    assert 0 <= screening["motifs"][0]["validation_metrics"]["pauROC"] <= 1
+    assert screening["motifs"][0]["gate_pass"] is True
+    assert screening["validation_gate"]["method"] == "metric_threshold"
+    assert confirmation["schema_version"] == 2
+    assert confirmation["stage"] == "confirmation"
+    assert confirmation["motifs"][0]["stability"] == 1.0
+    assert final["schema_version"] == 2
+    assert final["stage"] == "motifs"
+    assert final["motifs"][0]["tier"] == "confirmed"
+    assert final["motifs"][0]["fit_source"] == "refit"
+    assert final["motifs"][0]["validation_metrics"]["pauROC"] >= 0
+    assert final["motifs"][0]["test_metrics"]["pauROC"] >= 0
+    assert list((root / "screening" / "models").iterdir())
+    assert list((root / "confirmation" / "models").iterdir())
+    assert list((root / "motifs" / "models").iterdir())
+    assert not list(tmp_path.rglob("*.pkl"))
+    assert not list(tmp_path.rglob("profile_cache_*"))
+    for entry in screening["motifs"]:
+        assert read_model(root / "screening" / entry["model"]).name == entry["name"]
+    for entry in final["motifs"]:
+        assert read_model(root / "motifs" / entry["model"]).name == entry["name"]
 
     with pytest.raises(FileExistsError):
-        pipeline.run(
-            os.fspath(foreground),
-            os.fspath(background),
-            os.fspath(promoters),
-            os.fspath(output),
-            {"length": [4]},
-            "pauROC",
-        )
+        _run(pipeline, tmp_path)
 
 
 def test_pipeline_seed_and_order_are_independent_of_jobs(tmp_path, pwm_model):
-    foreground = tmp_path / "foreground.fa"
-    background = tmp_path / "background.fa"
-    promoters = tmp_path / "promoters.fa"
-    for path in (foreground, background, promoters):
-        path.write_text(
-            ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n>three\nACGTACGTACGT\n>four\nTACGTACGTACG\n"
-        )
+    paths = _write_small_fasta(tmp_path)
 
     def run(output, jobs):
-        DeNovoPipeline(
+        pipeline = DeNovoPipeline(
             FakeDiscovery(pwm_model),
             PerformanceEvaluator("peaks"),
             comparison_threshold=-1,
+            validation_metric_threshold=-1,
             number_of_motifs=1,
             jobs=jobs,
-            seed=41,
-        ).run(
-            os.fspath(foreground),
-            os.fspath(background),
-            os.fspath(promoters),
-            os.fspath(output),
-            {"length": [4]},
-            "pauROC",
+            split_settings=_settings(),
         )
+        return _run(pipeline, tmp_path, output_name=output, paths=paths)
 
-    run(tmp_path / "jobs1", 1)
-    run(tmp_path / "jobs2", 2)
+    first_root = run("jobs1", 1)
+    second_root = run("jobs2", 2)
     for relative in (
-        "fake/bootstrap/statistics.json",
-        "fake/motifs/statistics.json",
+        "splits.json",
+        "screening/statistics.json",
+        "confirmation/statistics.json",
+        "motifs/statistics.json",
     ):
-        first = (tmp_path / "jobs1" / relative).read_bytes()
-        second = (tmp_path / "jobs2" / relative).read_bytes()
-        assert first == second
+        assert (first_root / relative).read_bytes() == (
+            second_root / relative
+        ).read_bytes()
 
 
 def test_pipeline_accepts_mimosa_pvalue_bundle(
     tmp_path, pwm_model, sequences, monkeypatch
 ):
     monkeypatch.setattr("motifhorde.pipeline.comparison_sequences", lambda: sequences)
-    foreground = tmp_path / "foreground.fa"
-    background = tmp_path / "background.fa"
-    promoters = tmp_path / "promoters.fa"
-    fasta = ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n>three\nACGTACGTACGT\n>four\nTACGTACGTACG\n"
-    for path in (foreground, background, promoters):
-        path.write_text(fasta)
-
-    DeNovoPipeline(
+    pipeline = DeNovoPipeline(
         FakeDiscovery(pwm_model),
         PerformanceEvaluator("peaks"),
         comparison_criterion="p-value",
         comparison_threshold=1.0,
         mimosa_mc_replicates=2,
         number_of_motifs=1,
-    ).run(
-        os.fspath(foreground),
-        os.fspath(background),
-        os.fspath(promoters),
-        os.fspath(tmp_path / "output"),
-        {"length": [4]},
-        "pauROC",
+        validation_metric_threshold=-1,
+        split_settings=_settings(),
+    )
+    root = _run(pipeline, tmp_path)
+
+    assert (root / "motifs" / "statistics.json").is_file()
+
+
+def test_pipeline_screening_uses_train_and_excludes_test_from_confirmation_and_refit(
+    tmp_path, pwm_model
+):
+    calls = []
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model, calls),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=-1,
+        validation_metric_threshold=-1,
+        number_of_motifs=1,
+        split_settings=_settings(),
+        confirmation_splits=1,
+    )
+    root = _run(pipeline, tmp_path)
+    splits = json.loads((root / "splits.json").read_text())
+    roles = splits["foreground"]["folds"][0]["roles"]
+    test_names = set(roles["test"]["names"])
+    train_names = set(roles["train"]["names"])
+
+    screening_calls = [call for call in calls if call["number_of_motifs"] == 1]
+    assert screening_calls
+    assert set(screening_calls[0]["foreground_names"]) == train_names
+    assert not (set(screening_calls[0]["foreground_names"]) & test_names)
+    for call in calls:
+        assert not (set(call["foreground_names"]) & test_names)
+    refit_calls = [call for call in calls if call["number_of_motifs"] == 2]
+    assert len(refit_calls) == 1
+    assert set(refit_calls[0]["foreground_names"]) == set(
+        roles["train"]["names"]
+    ) | set(roles["validation"]["names"])
+
+
+def test_pipeline_validation_gate_can_reject_all_candidates(tmp_path, pwm_model):
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=-1,
+        validation_metric_threshold=1.1,
+        number_of_motifs=1,
+        split_settings=_settings(),
+    )
+    root = _run(pipeline, tmp_path)
+
+    screening = json.loads((root / "screening" / "statistics.json").read_text())
+    final = json.loads((root / "motifs" / "statistics.json").read_text())
+    assert screening["motifs"][0]["gate_pass"] is False
+    assert screening["motifs"][0]["gate_reason"] == "metric_threshold"
+    assert final["motifs"] == []
+
+
+def test_pipeline_null_gate_metadata_is_recorded(tmp_path, pwm_model):
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=-1,
+        null_shuffles=2,
+        validation_alpha=0.05,
+        number_of_motifs=1,
+        split_settings=_settings(),
+    )
+    root = _run(pipeline, tmp_path)
+
+    screening = json.loads((root / "screening" / "statistics.json").read_text())
+    assert screening["validation_gate"]["method"] == "null_max"
+    assert screening["validation_gate"]["shuffles"] == 2
+    assert screening["validation_gate"]["alpha"] == 0.05
+    assert screening["motifs"][0]["gate_reason"] == "null_max"
+    assert isinstance(screening["motifs"][0]["gate_threshold"], float)
+
+
+def test_pipeline_exploratory_tier_and_fallback_assignment(tmp_path, pwm_model):
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=1.1,
+        validation_metric_threshold=-1,
+        number_of_motifs=1,
+        split_settings=_settings(),
+    )
+    root = _run(pipeline, tmp_path)
+
+    confirmation = json.loads((root / "confirmation" / "statistics.json").read_text())
+    final = json.loads((root / "motifs" / "statistics.json").read_text())
+    assert confirmation["motifs"][0]["stability"] == 0.0
+    assert final["motifs"][0]["tier"] == "exploratory"
+    assert final["motifs"][0]["fit_source"] == "fallback"
+
+    hidden_root = _run(
+        DeNovoPipeline(
+            FakeDiscovery(pwm_model),
+            PerformanceEvaluator("peaks"),
+            comparison_threshold=1.1,
+            validation_metric_threshold=-1,
+            number_of_motifs=1,
+            split_settings=_settings(),
+            include_exploratory=False,
+        ),
+        tmp_path,
+        output_name="no_exploratory",
+    )
+    assert (
+        json.loads((hidden_root / "motifs" / "statistics.json").read_text())["motifs"]
+        == []
     )
 
-    assert (tmp_path / "output/fake/motifs/statistics.json").is_file()
+
+def test_pipeline_small_batch_falls_back_to_cv_without_test(tmp_path, pwm_model):
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=-1,
+        validation_metric_threshold=-1,
+        number_of_motifs=1,
+        split_settings=SplitSettings(min_eval_peaks=100, seed=41),
+        confirmation_splits=1,
+    )
+    root = _run(pipeline, tmp_path)
+
+    splits = json.loads((root / "splits.json").read_text())
+    assert splits["mode"] == "cv"
+    assert splits["requested_mode"] == "auto"
+    assert "test" not in splits["foreground"]["folds"][0]["roles"]
+    screening = json.loads((root / "screening" / "statistics.json").read_text())
+    final = json.loads((root / "motifs" / "statistics.json").read_text())
+    assert screening["split"]["mode"] == "cv"
+    assert screening["split"]["holdout"] is False
+    assert final["split"]["holdout"] is False
+    assert final["motifs"][0]["test_metrics"] is None
+
+
+def test_pipeline_uses_validation_metrics_for_ranking_and_test_once(
+    tmp_path, pwm_model
+):
+    class RecordingEvaluator(PerformanceEvaluator):
+        def __init__(self):
+            super().__init__("peaks")
+            self.calls = []
+
+        def evaluate(self, motif, positives, negatives, err_threshold):
+            self.calls.append((len(positives), len(negatives)))
+            return super().evaluate(motif, positives, negatives, err_threshold)
+
+    evaluator = RecordingEvaluator()
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        evaluator,
+        comparison_threshold=-1,
+        validation_metric_threshold=-1,
+        number_of_motifs=1,
+        split_settings=_settings(),
+    )
+    _run(pipeline, tmp_path)
+    # One screening validation pass and one final test pass for one candidate.
+    assert len(evaluator.calls) == 2
+
+
+def test_pipeline_reports_missing_split_groups_before_output(tmp_path, pwm_model):
+    foreground, background, promoters = _write_small_fasta(tmp_path)
+    pipeline = DeNovoPipeline(
+        FakeDiscovery(pwm_model),
+        PerformanceEvaluator("peaks"),
+        comparison_threshold=-1,
+        validation_metric_threshold=-1,
+        number_of_motifs=1,
+        split_settings=_settings(),
+        split_groups={"one": "g1"},
+    )
+    with pytest.raises(ValueError, match="--split-groups has no group"):
+        pipeline.run(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(promoters),
+            os.fspath(tmp_path / "output"),
+            {"length": [4]},
+            "pauROC",
+        )
+    assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.parametrize(
@@ -272,53 +510,8 @@ def test_tomtom_nonredundancy_families_do_not_depend_on_greedy_decisions(
     assert calls == [(["A", "B", "C"], ["A", "B", "C"])]
 
 
-def test_tomtom_bootstrap_compares_full_odd_even_sets(monkeypatch, pwm_model):
-    import motifhorde.tomtom as adapter
-
-    calls = []
-
-    def compare(queries, targets, *args):
-        calls.append(([q.name for q in queries], [t.name for t in targets]))
-        return [
-            [
-                TomtomResult(
-                    0.001 if q.name[0] != t.name[0] else 0.9, 0.1, 0.9, 0, 4, "+"
-                )
-                for t in targets
-            ]
-            for q in queries
-        ]
-
-    monkeypatch.setattr(adapter, "compare_models", compare)
-    records = [
-        EvaluatedMotif(
-            replace(pwm_model, name=f"{split[0]}{i}"),
-            f"{split}{i}",
-            f"task{i}",
-            split,
-            {"length": 4},
-            {"pauROC": 0.9 - i * 0.1},
-        )
-        for split in ("odd", "even")
-        for i in range(2)
-    ]
-    pipeline = DeNovoPipeline(
-        FakeDiscovery(pwm_model),
-        PerformanceEvaluator("peaks"),
-        comparison_backend="tomtom",
-    )
-    groups = pipeline._compare_bootstrap_motifs(
-        records, {"length": [4]}, comparison_sequences(), "pauROC", pipeline.comparison
-    )
-    assert calls[-1] == (["o0", "o1"], ["e0", "e1"])
-    assert [(p.query.id, p.target.id) for p in groups[0]["pairs"]] == [
-        ("odd0", "even0"),
-        ("odd1", "even1"),
-    ]
-
-
 def test_tomtom_final_assignment_compares_before_assigning_models(
-    tmp_path, monkeypatch, pwm_model, sequences
+    monkeypatch, pwm_model, sequences
 ):
     import motifhorde.tomtom as adapter
 
@@ -326,86 +519,84 @@ def test_tomtom_final_assignment_compares_before_assigning_models(
 
     def compare(queries, targets, *args):
         calls.append((len(queries), len(targets)))
-        values = [[0.001, 0.001, 0.9, 0.9], [0.9, 0.9, 0.001, 0.001]]
+        values = [[0.001, 0.9], [0.9, 0.001]]
         return [[TomtomResult(p, p * 4, 0.9, 0, 4, "+") for p in row] for row in values]
 
     monkeypatch.setattr(adapter, "compare_models", compare)
     metrics = {key: 0.8 for key in ("auROC", "auPRC", "pauROC", "pauPRC")}
-    records = [
+    candidates = [
         EvaluatedMotif(
-            pwm_model,
-            str(i),
-            str(i),
-            "odd" if i % 2 == 0 else "even",
+            replace(pwm_model, name=f"c{i}"),
+            f"c{i}",
+            f"t{i}",
+            "validation",
             {"length": 4},
             metrics,
+            tier="confirmed",
         )
-        for i in range(4)
+        for i in range(2)
     ]
-    pairs = [MatchedPair(records[i], records[i + 1], None) for i in (0, 2)]
-    pipeline = DeNovoPipeline(
-        FakeDiscovery(pwm_model),
-        PerformanceEvaluator("peaks"),
-        comparison_backend="tomtom",
-        number_of_motifs=1,
+    refit_models = [replace(pwm_model, name="r0"), replace(pwm_model, name="r1")]
+    settings = ComparisonSettings(
+        "p-value", 0.05, backend="tomtom", tomtom_command="fake"
     )
-    (tmp_path / "fake").mkdir()
-    final = pipeline._select_final_motifs(
-        [{"params": {"length": 4}, "pairs": pairs}],
-        comparison_sequences(),
-        sequences,
-        "fg",
-        "bg",
-        str(tmp_path),
-        "pauROC",
-        pipeline.comparison,
+    final = DeNovoPipeline._assign_refit_group(
+        candidates, refit_models, comparison_sequences(), settings, "pauROC"
     )
-    assert [r.name for r in final] == ["Fake-1", "Fake-2"]
-    assert calls == [(2, 4)]
+    assert [record.name for record in final] == ["r0", "r1"]
+    assert [record.fit_source for record in final] == ["refit", "refit"]
+    assert calls == [(2, 2)]
 
 
 def test_tomtom_full_fake_pipeline_provenance_order_and_no_overwrite(
     tmp_path, pwm_model, fake_tomtom
 ):
     command, log = fake_tomtom
-    fasta = tmp_path / "input.fa"
-    fasta.write_text(
-        ">one\nACGTACGTACGT\n>two\nTACGTACGTACG\n>three\nACGTACGTACGT\n>four\nTACGTACGTACG\n"
-    )
+    foreground, background, promoters = _write_small_fasta(tmp_path)
 
     def run(output, jobs):
-        DeNovoPipeline(
+        pipeline = DeNovoPipeline(
             FakeDiscovery(pwm_model),
             PerformanceEvaluator("peaks"),
             comparison_backend="tomtom",
             tomtom_command=str(command),
             number_of_motifs=1,
             jobs=jobs,
-            seed=41,
-        ).run(
-            str(fasta), str(fasta), str(fasta), str(output), {"length": [4]}, "pauROC"
+            split_settings=_settings(),
+            validation_metric_threshold=-1,
+            confirmation_splits=1,
+        )
+        return _run(
+            pipeline,
+            tmp_path,
+            output_name=output,
+            paths=(foreground, background, promoters),
         )
 
-    run(tmp_path / "jobs1", 1)
-    run(tmp_path / "jobs2", 2)
+    first_root = run("jobs1", 1)
+    second_root = run("jobs2", 2)
     for relative in (
-        "bootstrap/statistics.json",
+        "splits.json",
+        "screening/statistics.json",
+        "confirmation/statistics.json",
         "motifs/statistics.json",
+        "screening/comparisons.jsonl",
+        "confirmation/comparisons.jsonl",
         "motifs/comparisons.jsonl",
     ):
-        assert (tmp_path / "jobs1/fake" / relative).read_bytes() == (
-            tmp_path / "jobs2/fake" / relative
+        assert (first_root / relative).read_bytes() == (
+            second_root / relative
         ).read_bytes()
-    stats = json.loads((tmp_path / "jobs1/fake/motifs/statistics.json").read_text())
+    stats = json.loads((first_root / "motifs" / "statistics.json").read_text())
     assert stats["comparison"]["backend"] == "tomtom"
     assert stats["comparison"]["version"] == "5.5.9"
     assert stats["comparison"]["criterion"] == "p-value"
     assert len(stats["motifs"]) == 1
-    assert not list((tmp_path / "jobs1").rglob("profile_cache_*"))
-    previous = (tmp_path / "jobs1/fake/motifs/comparisons.jsonl").read_bytes()
+    assert not list((first_root.parent).rglob("profile_cache_*"))
+    previous = (first_root / "motifs" / "comparisons.jsonl").read_bytes()
     with pytest.raises(FileExistsError):
-        run(tmp_path / "jobs1", 1)
-    assert (tmp_path / "jobs1/fake/motifs/comparisons.jsonl").read_bytes() == previous
+        run("jobs1", 1)
+    assert (first_root / "motifs" / "comparisons.jsonl").read_bytes() == previous
     assert len(log.read_text().splitlines()) > 2
 
 
@@ -423,9 +614,22 @@ def test_tomtom_is_checked_before_discovery_or_outputs(tmp_path, pwm_model):
 
 def test_final_meme_export_retains_site_count_and_probabilities(tmp_path, pwm_model):
     pipeline = DeNovoPipeline(FakeDiscovery(pwm_model), PerformanceEvaluator("peaks"))
-    record = FinalMotif(pwm_model, "Fixture", {}, {"pauROC": 0.8})
+    record = FinalMotif(
+        pwm_model,
+        "Fixture",
+        {},
+        {"pauROC": 0.8},
+        {"pauROC": 0.7},
+        "confirmed",
+        1.0,
+        "refit",
+    )
     pipeline._save_results(
-        [record], tmp_path / "motifs", comparison_sequences(), "pauROC"
+        [record],
+        tmp_path / "motifs",
+        comparison_sequences(),
+        "pauROC",
+        DataSplits("holdout", (SplitFold(0, (0,), (1,), (2,)),), 41, "sequences"),
     )
     path = tmp_path / "motifs/models/all_motifs_in_pfm_form.meme"
     assert "nsites= 1000" in path.read_text()

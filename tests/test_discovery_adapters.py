@@ -28,6 +28,14 @@ def _executable(path, source):
     return path
 
 
+def _meme2meme_passthrough(tmp_path):
+    return _executable(
+        tmp_path / "meme2meme-fake",
+        "import pathlib, sys\n"
+        "sys.stdout.write(pathlib.Path(sys.argv[1]).read_text())\n",
+    )
+
+
 def _meme_text(*names, length=4):
     rows = "\n".join("0.25 0.25 0.25 0.25" for _ in range(length))
     return "\n".join(
@@ -104,7 +112,10 @@ def test_meme_reads_standard_output_in_manifest_order(tmp_path):
         "(root / 'meme.txt').write_text(" + repr(_meme_text("Second", "First")) + ")\n",
     )
 
-    models = MemeDiscoveryTool(command=os.fspath(command)).discover(
+    models = MemeDiscoveryTool(
+        command=os.fspath(command),
+        meme2meme_command=os.fspath(_meme2meme_passthrough(tmp_path)),
+    ).discover(
         os.fspath(foreground),
         os.fspath(background),
         os.fspath(tmp_path / "out"),
@@ -125,7 +136,10 @@ def test_streme_reads_direct_meme_output(tmp_path):
         "print(" + repr(_meme_text("Only")) + ")\n",
     )
 
-    models = StremeDiscoveryTool(command=os.fspath(command)).discover(
+    models = StremeDiscoveryTool(
+        command=os.fspath(command),
+        meme2meme_command=os.fspath(_meme2meme_passthrough(tmp_path)),
+    ).discover(
         os.fspath(foreground),
         os.fspath(background),
         os.fspath(tmp_path / "out"),
@@ -150,7 +164,9 @@ def test_bamm_runs_streme_then_reads_models(tmp_path):
     )
 
     models = BammDiscoveryTool(
-        bamm_command=os.fspath(bamm), streme_command=os.fspath(streme)
+        bamm_command=os.fspath(bamm),
+        streme_command=os.fspath(streme),
+        meme2meme_command=os.fspath(_meme2meme_passthrough(tmp_path)),
     ).discover(
         os.fspath(foreground),
         os.fspath(background),
@@ -429,7 +445,57 @@ def test_discovery_rejects_wrong_meme_length(tmp_path):
     )
 
     with pytest.raises(ValueError, match="expected 4"):
-        MemeDiscoveryTool(command=os.fspath(command)).discover(
+        MemeDiscoveryTool(
+            command=os.fspath(command),
+            meme2meme_command=os.fspath(_meme2meme_passthrough(tmp_path)),
+        ).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=4,
+        )
+
+
+def test_meme2meme_failure_is_reported(tmp_path):
+    foreground, background = _inputs(tmp_path)
+    meme = _executable(
+        tmp_path / "meme-fake",
+        "import pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[sys.argv.index('-oc') + 1])\n"
+        "(root / 'meme.txt').write_text(" + repr(_meme_text("Only")) + ")\n",
+    )
+    converter = _executable(
+        tmp_path / "meme2meme-fake",
+        "import sys\nprint('conversion error', file=sys.stderr)\nsys.exit(4)\n",
+    )
+    with pytest.raises(RuntimeError, match="Return code: 4"):
+        MemeDiscoveryTool(
+            command=os.fspath(meme),
+            meme2meme_command=os.fspath(converter),
+        ).discover(
+            os.fspath(foreground),
+            os.fspath(background),
+            os.fspath(tmp_path / "out"),
+            1,
+            length=4,
+        )
+
+
+def test_meme2meme_empty_output_is_an_error(tmp_path):
+    foreground, background = _inputs(tmp_path)
+    meme = _executable(
+        tmp_path / "meme-fake",
+        "import pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[sys.argv.index('-oc') + 1])\n"
+        "(root / 'meme.txt').write_text(" + repr(_meme_text("Only")) + ")\n",
+    )
+    converter = _executable(tmp_path / "meme2meme-fake", "pass\n")
+    with pytest.raises(RuntimeError, match="meme2meme produced no MEME output"):
+        MemeDiscoveryTool(
+            command=os.fspath(meme),
+            meme2meme_command=os.fspath(converter),
+        ).discover(
             os.fspath(foreground),
             os.fspath(background),
             os.fspath(tmp_path / "out"),
@@ -510,3 +576,35 @@ def test_run_checked_does_not_use_shell(monkeypatch):
     monkeypatch.setattr("motifhorde.external.subprocess.run", fake_run)
     run_checked(["echo", "$(touch should-not-run)"])
     assert seen["shell"] is False
+
+
+def test_meme2meme_blank_line_after_motif_is_compacted(tmp_path):
+    foreground, background = _inputs(tmp_path)
+    meme = _executable(
+        tmp_path / "meme-fake",
+        "import pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[sys.argv.index('-oc') + 1])\n"
+        "(root / 'meme.txt').write_text(" + repr(_meme_text("Only")) + ")\n",
+    )
+    converter = _executable(
+        tmp_path / "meme2meme-fake",
+        "import pathlib, sys\n"
+        "lines = pathlib.Path(sys.argv[1]).read_text().splitlines()\n"
+        "out = []\n"
+        "for line in lines:\n"
+        "    out.append(line)\n"
+        "    if line.startswith('MOTIF'):\n"
+        "        out.append('')\n"
+        "sys.stdout.write('\\n'.join(out) + '\\n')\n",
+    )
+    models = MemeDiscoveryTool(
+        command=os.fspath(meme),
+        meme2meme_command=os.fspath(converter),
+    ).discover(
+        os.fspath(foreground),
+        os.fspath(background),
+        os.fspath(tmp_path / "out"),
+        1,
+        length=4,
+    )
+    assert [(model.name, model.motif_length) for model in models] == [("Meme-1", 4)]

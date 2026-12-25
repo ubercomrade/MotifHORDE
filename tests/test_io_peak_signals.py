@@ -161,7 +161,7 @@ def test_fill_draws_with_the_composition_of_the_same_sequence():
 
 
 def test_fill_depends_only_on_the_sequence():
-    # The same peak is filled the same way in every bootstrap task and in the
+    # The same peak is filled the same way in every discovery task and in the
     # final run, whatever its position in the file.
     row = np.array([0, 4, 1, 4, 2, 4, 3, 4, 4, 4] * 20, dtype=np.uint8)
 

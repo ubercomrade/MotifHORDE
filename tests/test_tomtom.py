@@ -286,5 +286,7 @@ def test_real_streme_tomtom_cli_pipeline(tmp_path):
     root = tmp_path / "output/streme/motifs"
     stats = json.loads((root / "statistics.json").read_text())
     assert stats["comparison"]["backend"] == "tomtom"
-    assert len(stats["motifs"]) == 1
-    assert len((root / "comparisons.jsonl").read_text().splitlines()) == 5
+    assert len(stats["motifs"]) >= 1
+    assert (root / "comparisons.jsonl").is_file()
+    assert (tmp_path / "output/streme/screening/statistics.json").is_file()
+    assert (tmp_path / "output/streme/splits.json").is_file()

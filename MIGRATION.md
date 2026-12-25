@@ -1,13 +1,52 @@
-## Monte Carlo defaults and GPU
+## Mimosa 2.1.0 and train/validation/test workflow
 
-The default Mimosa Monte Carlo replicate count is now 500 instead of 1000.
-This raises the smallest raw p-value from 1/1001 to 1/501 and may change BH
-selection. Set `--mimosa-mc-replicates 1000` (or `mimosa_mc_replicates=1000`)
-to retain the former setting. An installed compatible JAX GPU plugin enables
-accelerator execution; the locked default environment remains CPU-only. Use
-`uv sync --locked --extra cuda` for NVIDIA or `uv sync --locked --extra rocm`
-for AMD with compatible system ROCm 7. Supply the same extra to `uv run`;
-the two extras are mutually exclusive.
+MotifHORDE now requires `mimosa-tool>=2.1.0,<2.2` with the mandatory native Rust
+CPU backend (`mimosa._native`). The `cuda` and `rocm` extras and the JAX/GPU
+runtime were removed; `JAX_PLATFORMS` and GPU drivers no longer affect
+comparison or Monte Carlo. MotifHORDE itself remains pure Python: published
+Mimosa wheels need no Rust toolchain, while building `mimosa-tool` from source
+requires Rust. `mimosa_version` is still recorded in `statistics.json`; old
+result directories remain untouched and are not migrated automatically.
+
+The odd/even bootstrap was replaced by a deterministic group-aware
+train/validation/test workflow:
+
+- CLI defaults are a `60/20/20` split, `--seed 127`, `--min-eval-peaks 100`.
+  With `--split-mode auto`, batches that cannot supply 100 validation and test
+  peaks fall back to repeated group-aware CV (`--cv-repeats 2`,
+  `--cv-train-fraction 0.8`) with no separate test; their metrics are marked as
+  validation.
+- Groups come from overlapping `name::chrom:start-end(strand)` intervals or an
+  explicit `--split-groups` table; exact duplicate sequences stay together.
+  Foreground and background are split by role together.
+- Each grid parameter combination runs one discovery on train. Validation
+  candidates are scored on validation against validation background and pass
+  a family-wise gate (`--validation-alpha 0.05`, `--null-shuffles 20`) or an
+  explicit `--validation-metric-threshold`. Only `--metric` drives selection.
+- A shortlist (`--confirmation-top-k 10`) is confirmed on
+  `--confirmation-splits 2` splits inside non-test data; confirmed requires
+  rediscovery in `--confirmation-min-fraction 1.0` (default both splits).
+  Other validation-passing candidates are `exploratory` unless
+  `--no-include-exploratory`.
+- Selected parameters are refitted on train+validation only; test is evaluated
+  once and its metrics never drive selection.
+- New output layout is `splits.json` plus `screening/`, `confirmation/` and
+  `motifs/`, with `schema_version: 2`. Legacy `bootstrap/` directories are left
+  untouched. Tomtom reports are written per stage as `comparisons.jsonl`.
+- `--seed` is now effective for splits, null shuffles and confirmation; it is
+  still separate from `--mimosa-mc-seed` and tool-specific discovery seeds.
+  Internal `Bootstrapper` helpers were replaced by reusable task execution and
+  splitting helpers; the four CLI positionals and discovery tool names remain
+  unchanged.
+- MEME, STREME and BaMM output is converted to compact MEME through the
+  external MEME Suite command `meme2meme` before Mimosa reads it. Its executable
+  resolves via `--meme2meme-command`, `HORDEMOTIFS_MEME2MEME_COMMAND`, then
+  `PATH`, and the MEME conda package already provides it. This handles the full
+  verbose MEME 5.5.x `meme.txt` format that `mimosa.read_meme` does not parse.
+
+The default Mimosa Monte Carlo replicate count remains 500 (minimum raw
+p-value 1/501). Set `--mimosa-mc-replicates 1000` (or
+`mimosa_mc_replicates=1000`) to retain the former 1000-replicate setting.
 
 ## Mimosa 2.0.1
 
@@ -24,9 +63,10 @@ parameters; model and MEME formats are unchanged.
 ## Optional Tomtom backend
 
 Existing commands keep Mimosa profile comparison and the default score
-threshold of 0.9. Four positional arguments, discovery tools, bootstrap task
-IDs, model bundles and result directories are unchanged. SiteGA stays disabled.
-No new Python dependencies or model serialization formats are introduced.
+threshold of 0.9. Four positional arguments, discovery tools and model bundles
+are unchanged; task IDs and result directories follow the new
+screening/confirmation layout described above. SiteGA stays disabled. No new
+Python dependencies or model serialization formats are introduced.
 
 Use `--comparison-backend tomtom` to switch all comparison stages to external
 Tomtom. Its default criterion is `p-value` and threshold is 0.05. The selected
@@ -53,11 +93,13 @@ FDR guarantee for the adaptively selected final motif set.
 
 ## Statistics and MEME export
 
-Statistics retain JSON `schema_version: 1` with an additive `comparison`
-object. Consumers should tolerate this extra top-level field. Tomtom also
-writes `motifs/comparisons.jsonl`, one versioned record per batch containing
-raw statistics, alignments, adjusted p-values and exact BH-family indices.
-The report's matrix order maps to its ordered query and target lists.
+Statistics now use JSON `schema_version: 2` with separate `validation_metrics`
+and `test_metrics`, tier/stability/fit metadata, split settings and a
+`comparison` object. Legacy schema 1 results under `bootstrap/` remain readable
+and untouched. Tomtom writes stage-local `comparisons.jsonl` reports, one
+versioned record per batch containing raw statistics, alignments, adjusted
+p-values and exact BH-family indices. The report's matrix order maps to its
+ordered query and target lists.
 
 The shared MEME writer now normalizes count matrices before writing the
 `letter-probability matrix`. It rejects nonpositive site counts and negative
